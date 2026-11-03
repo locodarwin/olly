@@ -1311,6 +1311,13 @@ def test_signal_while_waiting(tmpdir):
         return (wstatus is not None and os.WIFSIGNALED(wstatus)
                 and os.WTERMSIG(wstatus) == sig)
 
+    def ended_by_hangup(wstatus):
+        # Usually SIGHUP. Under load a read can fail with EIO just before it
+        # lands, which exits through die() and saves the work the same way.
+        return killed_by(wstatus, signal.SIGHUP) or (
+            wstatus is not None and os.WIFEXITED(wstatus)
+            and os.WEXITSTATUS(wstatus) == 1)
+
     saved_dir = os.environ["OLLY_RECOVERY_DIR"]
     os.environ["OLLY_RECOVERY_DIR"] = rec_dir
     try:
@@ -1327,7 +1334,7 @@ def test_signal_while_waiting(tmpdir):
                 fh.write("original\n")
             st = hang_up(argv, keys)
             check("closing the terminal in %s ends Olly" % label,
-                  killed_by(st, signal.SIGHUP), True)
+                  ended_by_hangup(st), True)
             check("and keeps the work", recovered(), want)
             st = run_until_signal(argv, signal.SIGTERM, keys=keys)[3]
             check("SIGTERM in %s ends Olly" % label,
@@ -1340,7 +1347,7 @@ def test_signal_while_waiting(tmpdir):
         for label, keys in [("the open dialog", ["\x0f"]),
                             ("the help screen", ["\x1f"])]:
             check("closing the terminal in %s ends Olly" % label,
-                  killed_by(hang_up([OLLY, path], keys), signal.SIGHUP), True)
+                  ended_by_hangup(hang_up([OLLY, path], keys)), True)
             st = run_until_signal([OLLY, path], signal.SIGTERM, keys=keys)[3]
             check("SIGTERM in %s ends Olly" % label,
                   killed_by(st, signal.SIGTERM), True)

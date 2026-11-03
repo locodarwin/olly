@@ -137,6 +137,7 @@ static _Noreturn void die(const char *s);
 static void editor_set_status_message(const char *fmt, ...) PRINTF_LIKE(1, 2);
 static void write_recovery_file(void);
 static void sanitize_text(char *s);
+static int write_all(int fd, const void *p0, size_t n);
 
 /* Make room for `extra` more bytes. Capacity doubles, so a frame costs a few
  * reallocs in total; growing by exactly the appended length cost one realloc
@@ -174,8 +175,8 @@ static _Noreturn void die(const char *s) {
   int saved_errno = errno;
   char shown[PATH_MAX];
   write_recovery_file();
-  write(STDOUT_FILENO, "\x1b[2J", 4);
-  write(STDOUT_FILENO, "\x1b[H", 3);
+  write_all(STDOUT_FILENO, "\x1b[2J", 4);
+  write_all(STDOUT_FILENO, "\x1b[H", 3);
   snprintf(shown, sizeof(shown), "%s", s);
   sanitize_text(shown);
   errno = saved_errno;
@@ -725,7 +726,8 @@ static void handle_fatal_signal(int sig) {
    * code from a signal handler, which is not async-signal-safe and can
    * deadlock if the signal interrupted libc or a mutation. */
   fatal_signal = sig;
-  write(STDOUT_FILENO, reset, sizeof(reset) - 1);
+  ssize_t ignored = write(STDOUT_FILENO, reset, sizeof(reset) - 1);
+  (void)ignored;  /* nothing to do if the terminal is already gone */
 }
 
 static void finish_fatal_signal(void) {
@@ -2995,7 +2997,10 @@ static enum save_result save_to(const char *name, int is_new,
   /* The owner comes first: if it can't be matched, the temp file goes before
    * it ever holds any content. */
   if (target_exists) {
-    (void)fchown(fd, st.st_uid, st.st_gid);
+    /* The result doesn't decide anything: temp_can_replace looks at the owner
+     * the file actually ended up with. */
+    int chown_result = fchown(fd, st.st_uid, st.st_gid);
+    (void)chown_result;
     if (!temp_can_replace(fd, target, &st)) {
       close(fd);
       unlink(tmp);

@@ -64,6 +64,14 @@ def scenarios(olly_source):
     os.makedirs(home, mode=0o700)
     os.chown(home, BOB, BOB_GROUP)
     env = {"HOME": home, "XDG_STATE_HOME": os.path.join(home, "state")}
+    # Under a sanitizer, reports must go somewhere the other user can write.
+    san_logs = None
+    if "ASAN_OPTIONS" in os.environ:
+        san_logs = os.path.join(ROOT, "sanitizer")
+        os.makedirs(san_logs)
+        os.chmod(san_logs, 0o1777)
+        env["ASAN_OPTIONS"] = "detect_leaks=0:log_path=%s/asan" % san_logs
+        env["UBSAN_OPTIONS"] = "print_stacktrace=1:log_path=%s/ubsan" % san_logs
     bob = ["/usr/bin/setpriv", "--reuid=%d" % BOB, "--regid=%d" % BOB_GROUP,
            "--groups=%d" % TEAM, olly]
 
@@ -116,6 +124,12 @@ def scenarios(olly_source):
     run(bob + [p], ["X", SAVE, WAIT], env=env)
     check("the edit is saved", read(p), "Xdata\n")
     check("the group is unchanged", owner(p), (BOB, OUTSIDERS, 0o640))
+
+    if san_logs:
+        reports = os.listdir(san_logs)
+        check("no sanitizer reports", reports, [])
+        for name in reports:
+            print(read(os.path.join(san_logs, name)))
 
     print("\n%d failed" % FAILURES)
     return 1 if FAILURES else 0

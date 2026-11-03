@@ -21,4 +21,7 @@ jobs:
       - run: make test-oom
       # Failure-injection check for the durable-save fsync path.
       - run: make test-io
+      - run: make check-hardening
+      # The regression tests again, failing on any sanitizer report.
+      - run: make test-sanitize CC=clang
       - run: make bench-core

@@ -82,6 +82,9 @@ back to `~/.local/bin` automatically - no `sudo` needed. You can override the
 target with `make install PREFIX=/some/dir` or stage a package with
 `make install DESTDIR=/wherever`. `make uninstall` to remove it.
 
+The build turns on compiler hardening (PIE, stack protection, fortified libc
+calls, full RELRO). If your compiler doesn't have those flags, use `make HARDEN=`.
+
 ## Usage
 
 ```sh
