@@ -389,4 +389,7 @@ After saving, the undo history is kept, but the dirty flag is cleared.
   wide, and the file keeps its real bytes. File names get the same treatment,
   shown as a plain `?`. Files in other encodings display this way too: Olly's
   display is UTF-8, though saving still preserves them exactly.
+- A line longer than about 2 GB can't be edited, and a run of tabs counts for
+  what it expands to on screen. Olly refuses such a file with `line too long`
+  and leaves it untouched. On screen, a character shows up to 32 combining marks.
 - The status bar shows the file name capped at 20 characters.

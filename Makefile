@@ -28,9 +28,13 @@ install: olly
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/olly $(LOCALBIN)/olly
 
-test: olly
+test: olly test-limits
 	python3 tests/test_olly.py ./olly
 	python3 tests/fuzz_replace.py ./olly
+
+test-limits:
+	$(CC) $(CFLAGS) tests/limits.c -o tests/limits
+	tests/limits
 
 test-oom: olly
 	python3 tests/oom_sweep.py ./olly
@@ -50,6 +54,6 @@ bench: olly
 	python3 tests/bench_olly.py ./olly
 
 clean:
-	rm -f olly editor
+	rm -f olly editor tests/limits
 
-.PHONY: clean install uninstall test test-oom test-io strict bench-core bench
+.PHONY: clean install uninstall test test-limits test-oom test-io strict bench-core bench

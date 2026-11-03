@@ -124,8 +124,8 @@ static struct undoState U;
 
 struct abuf {
   char *b;
-  int len;
-  int cap;
+  size_t len;
+  size_t cap;
 };
 
 #define ABUF_INIT {NULL, 0, 0}
@@ -138,27 +138,30 @@ static void sanitize_text(char *s);
 /* Make room for `extra` more bytes. Capacity doubles, so a frame costs a few
  * reallocs in total; growing by exactly the appended length cost one realloc
  * per append, and the status bar appended its padding a byte at a time. */
-static void ab_reserve(struct abuf *ab, int extra) {
-  if (ab->b != NULL && ab->len + extra <= ab->cap) return;
-  int cap = ab->cap ? ab->cap : 4096;
-  while (cap < ab->len + extra) cap *= 2;
-  char *new = realloc(ab->b, (size_t)cap);
+static void ab_reserve(struct abuf *ab, size_t extra) {
+  if (extra > SIZE_MAX - ab->len) die("ab_append");
+  size_t need = ab->len + extra;
+  if (ab->b != NULL && need <= ab->cap) return;
+  size_t cap = ab->cap ? ab->cap : 4096;
+  while (cap < need) cap = (cap > SIZE_MAX / 2) ? need : cap * 2;
+  char *new = realloc(ab->b, cap);
   if (new == NULL) die("ab_append");
   ab->b = new;
   ab->cap = cap;
 }
 
 static void ab_append(struct abuf *ab, const char *s, int len) {
-  ab_reserve(ab, len);
+  if (len <= 0) return;
+  ab_reserve(ab, (size_t)len);
   memcpy(&ab->b[ab->len], s, (size_t)len);
-  ab->len += len;
+  ab->len += (size_t)len;
 }
 
 static void ab_append_fill(struct abuf *ab, char c, int n) {
   if (n <= 0) return;
-  ab_reserve(ab, n);
+  ab_reserve(ab, (size_t)n);
   memset(&ab->b[ab->len], c, (size_t)n);
-  ab->len += n;
+  ab->len += (size_t)n;
 }
 
 /* The message can hold a file name picked in the open dialog, so it is cleaned
@@ -175,6 +178,18 @@ static _Noreturn void die(const char *s) {
   errno = saved_errno;
   perror(shown);
   exit(1);
+}
+
+/* A buffer that cannot be represented is refused rather than left to overflow
+ * an int: row sizes, render sizes and cursor offsets are all ints. */
+static _Noreturn void die_too_large(const char *what) {
+  errno = EFBIG;
+  die(what);
+}
+
+/* Room for `extra` more bytes on a row of `size`, plus its terminating NUL. */
+static void row_size_check(int size, size_t extra) {
+  if (extra >= (size_t)INT_MAX - (size_t)size) die_too_large("line too long");
 }
 
 /* Out of memory is fatal. Routing every allocation through these means it
@@ -597,9 +612,14 @@ static void clear_recovery_files(void) {
   if (recovery_meta_path[0] != '\0') unlink(recovery_meta_path);
 }
 
+/* Set while rows are being read in. Each row loaded marks the buffer dirty, but
+ * nothing has been typed yet, so a failure then has no work to save. Writing a
+ * checkpoint would store a partial file and overwrite any real recovery data. */
+static int loading_rows;
+
 /* Best effort recovery checkpoint. */
 static void write_recovery_file(void) {
-  if (!E.dirty || recovery_path[0] == '\0') return;
+  if (!E.dirty || loading_rows || recovery_path[0] == '\0') return;
   int fd = open(recovery_path,
       O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (fd == -1) return;
@@ -866,10 +886,13 @@ static void editor_update_row(erow *row) {
 
   if (row->rcap == 0) row->render = NULL;
   {
-    int need = row->size + tabs * (KILO_TAB_STOP - 1) + 1;
-    if (row->rcap < need) {
+    /* 64-bit: a long run of tabs would overflow an int here, and the wrapped
+     * size then undersized the buffer filled below. */
+    int64_t need = (int64_t)row->size + (int64_t)tabs * (KILO_TAB_STOP - 1) + 1;
+    if (need > INT_MAX) die_too_large("line too long");
+    if (row->rcap < (int)need) {
       row->render = xrealloc(row->render, (size_t)need);
-      row->rcap = need;
+      row->rcap = (int)need;
     }
   }
 
@@ -888,32 +911,34 @@ static void editor_update_row(erow *row) {
 
 static void editor_insert_row(int at, char *s, size_t len) {
   if (at < 0 || at > E.numrows) return;
-  if (len > (size_t)INT_MAX) die("line too long");
-  /* Allocate the new row's text before touching the array. The memmove below
+  row_size_check(0, len);
+  /* Build the new row completely before touching the array. The memmove below
    * duplicates each shifted row's pointers into the next slot for an instant;
    * if an allocation failed after that and died, editor_cleanup would free
-   * the duplicated pointer twice. Allocating first means a failure here dies
-   * with the array still consistent. */
-  char *chars = xmalloc(len + 1);
-  memcpy(chars, s, len);
-  chars[len] = '\0';
+   * the duplicated pointer twice. Doing every step that can fail first means a
+   * failure here dies with the array still consistent. */
+  erow nr;
+  nr.size = (int)len;
+  nr.chars = xmalloc(len + 1);
+  memcpy(nr.chars, s, len);
+  nr.chars[len] = '\0';
+  nr.rsize = 0;
+  nr.render = NULL;
+  nr.rcap = 0;
+  nr.crlf = E.eol_crlf;  /* default; loaders and splitters override it */
+  editor_update_row(&nr);
 
   /* Double the capacity when full, so loading an n-line file costs O(log n)
    * reallocations rather than one per line. */
   if (E.numrows == E.rowcap) {
+    if (E.rowcap > INT_MAX / 2) die_too_large("too many lines");
     E.rowcap = E.rowcap ? E.rowcap * 2 : 32;
     E.row = xrealloc(E.row, sizeof(erow) * (size_t)E.rowcap);
   }
   memmove(&E.row[at + 1], &E.row[at],
       sizeof(erow) * (size_t)(E.numrows - at));
 
-  E.row[at].size = (int)len;
-  E.row[at].chars = chars;
-  E.row[at].rsize = 0;
-  E.row[at].render = NULL;
-  E.row[at].rcap = 0;
-  E.row[at].crlf = E.eol_crlf;  /* default; loaders and splitters override it */
-  editor_update_row(&E.row[at]);
+  E.row[at] = nr;
 
   E.numrows++;
   E.dirty++;
@@ -935,6 +960,7 @@ static void editor_delete_row(int at) {
 
 static void editor_row_insert_char(erow *row, int at, int c) {
   if (at < 0 || at > row->size) at = row->size;
+  row_size_check(row->size, 1);
   row->chars = xrealloc(row->chars, (size_t)row->size + 2);
   memmove(&row->chars[at + 1], &row->chars[at],
       (size_t)(row->size - at + 1));
@@ -945,20 +971,22 @@ static void editor_row_insert_char(erow *row, int at, int c) {
 }
 
 static void editor_row_append_string(erow *row, char *s, size_t len) {
+  row_size_check(row->size, len);
   row->chars = xrealloc(row->chars, (size_t)row->size + len + 1);
   memcpy(&row->chars[row->size], s, len);
-  row->size += len;
+  row->size += (int)len;
   row->chars[row->size] = '\0';
   editor_update_row(row);
 }
 
 static void editor_row_insert_n(erow *row, int at, const char *s, size_t n) {
   if (at < 0 || at > row->size) at = row->size;
+  row_size_check(row->size, n);
   row->chars = xrealloc(row->chars, (size_t)row->size + n + 1);
   memmove(&row->chars[(size_t)at + n], &row->chars[at],
       (size_t)(row->size - at + 1));
   memcpy(&row->chars[at], s, n);
-  row->size += n;
+  row->size += (int)n;
   editor_update_row(row);
   E.dirty++;
 }
@@ -1546,21 +1574,21 @@ static int selection_range(int *ax, int *ay, int *bx, int *by) {
 /* Bytes spanned by the selection, counting one per internal line break. Used
  * only for the status-bar count, so whether a line break is "one byte" is a
  * display choice rather than a correctness one. */
-static int selection_bytes(void) {
+static size_t selection_bytes(void) {
   int ax, ay, bx, by;
   if (!selection_range(&ax, &ay, &bx, &by)) return 0;
   if (ay == by) {
     int sz = (ay < E.numrows) ? E.row[ay].size : 0;
     if (ax < 0) ax = 0;
     if (bx > sz) bx = sz;
-    return (bx > ax) ? bx - ax : 0;
+    return (bx > ax) ? (size_t)(bx - ax) : 0;
   }
-  int total = 0;
-  if (ay < E.numrows) total += E.row[ay].size - ax;
+  size_t total = 0;
+  if (ay < E.numrows) total += (size_t)(E.row[ay].size - ax);
   int i;
-  for (i = ay + 1; i < by && i < E.numrows; i++) total += E.row[i].size;
-  total += bx;
-  total += (by - ay);
+  for (i = ay + 1; i < by && i < E.numrows; i++) total += (size_t)E.row[i].size;
+  total += (size_t)bx;
+  total += (size_t)(by - ay);
   return total;
 }
 
@@ -1596,23 +1624,29 @@ static void selection_row_rx(int filerow, int *out0, int *out1) {
 
 /* Copy the selected bytes into a freshly allocated, NUL-terminated buffer
  * (internal line breaks become '\n'), matching selection_bytes()'s count. The
- * caller frees it. Returns NULL with *outlen 0 when the selection is empty. */
+ * caller frees it. Returns NULL with *outlen 0 when the selection is empty, and
+ * NULL with *outlen -1 when it is too large for the clipboard's int size. */
 static char *selection_dup(int *outlen) {
   int ax, ay, bx, by;
   *outlen = 0;
   if (!selection_range(&ax, &ay, &bx, &by)) return NULL;
   if (ay == by && ax == bx) return NULL;
 
-  int size;
+  size_t size;
   if (ay == by) {
-    size = bx - ax;
+    size = (size_t)(bx - ax);
   } else {
-    size = (E.row[ay].size - ax) + 1;   /* tail of the top row + its newline */
+    size = (size_t)(E.row[ay].size - ax) + 1;  /* tail of the top row + newline */
     int i;
-    for (i = ay + 1; i < by && i < E.numrows; i++) size += E.row[i].size + 1;
-    size += bx;                          /* head of the bottom row */
+    for (i = ay + 1; i < by && i < E.numrows; i++)
+      size += (size_t)E.row[i].size + 1;
+    size += (size_t)bx;                        /* head of the bottom row */
   }
-  char *buf = xmalloc((size_t)size + 1);
+  if (size > (size_t)INT_MAX - 1) {
+    *outlen = -1;
+    return NULL;
+  }
+  char *buf = xmalloc(size + 1);
   int pos = 0;
   if (ay == by) {
     memcpy(buf + pos, E.row[ay].chars + ax, (size_t)(bx - ax));
@@ -1739,6 +1773,21 @@ static void clipboard_sync_system(void) {
   write_all(STDOUT_FILENO, "\x07", 1);  /* BEL terminator (widely accepted) */
 }
 
+/* Copy the selection to the clipboard, in the editor and on the system. On a
+ * selection too large to hold, say so, leave the clipboard as it was and return
+ * 0, so a cut knows not to delete text it never copied. */
+static int selection_copy(int *n) {
+  char *s = selection_dup(n);
+  if (*n < 0) {
+    editor_set_status_message("Selection too large to copy");
+    return 0;
+  }
+  clipboard_set(s, *n);
+  free(s);
+  clipboard_sync_system();
+  return 1;
+}
+
 /* Scratch buffer for the bytes of one drawn row (a horizontal slice, possibly
  * with a leading pad space where a wide glyph is cut by the scroll edge). */
 static char *drawbuf;
@@ -1797,6 +1846,11 @@ static int gutter_tilde_str(char *dst, int gutter_w) {
                   gutter_w - 3, "");
 }
 
+/* Zero-width marks kept on one cell. They cost no columns, so without a limit one
+ * long line of them would put its whole length into every frame. Thirty is the
+ * most that Unicode's stream-safe text format ever stacks, so real text fits. */
+#define DRAW_MAX_ZERO_WIDTH 32
+
 /* What a file's control byte or malformed sequence is drawn as: a '?' in the
  * opposite video to its surroundings. The file's bytes must never reach the
  * terminal, which would act on them: moving the cursor, repainting the screen,
@@ -1839,17 +1893,15 @@ static void editor_draw_text_row(struct abuf *ab, int y, erow *row,
     col += w;
   }
 
-  /* Emit the visible slice, toggling reverse video at the selection edges.
-   * Worst case per byte is a placeholder plus both escape sequences,
-   * so size the buffer against the whole render length, not the visible width:
-   * a run of zero-width combining marks can consume every column budget-free
-   * iteration. */
+  /* Emit the visible slice, toggling reverse video at the selection edges. The
+   * buffer grows as it fills: the output depends on the visible width, not on
+   * the length of the line, however long that is. */
   int has_sel = (sel1 > sel0);
   int gw = E.gutter_w;
   int text_cols = TEXT_COLS();
   char gnum[32];
   int gbytes = gutter_number_str(y + E.rowoff, gnum, gw);
-  drawbuf_ensure(gbytes + left_pad + rs * 16 + 16);
+  drawbuf_ensure(gbytes + left_pad + 64);
   int p = 0;
   if (gbytes) {
     memcpy(drawbuf + p, gnum, (size_t)gbytes);
@@ -1860,12 +1912,22 @@ static void editor_draw_text_row(struct abuf *ab, int y, erow *row,
   int dcol = col;      /* absolute display column of the character at i */
   int vis = left_pad;  /* visible columns emitted so far */
   int in_sel = 0;
+  int zero_run = 0;    /* zero-width marks emitted on the current cell */
   while (i < rs && vis < text_cols) {
     int nb;
     uint32_t cp = utf8_decode(r, rs, i, &nb);
     int printable = utf8_is_printable((unsigned char)r[i], cp, nb);
     int w = printable ? olly_wcwidth(cp) : 1;
     if (vis + w > text_cols) break;  /* would overflow the right edge */
+    if (w == 0) {
+      if (zero_run >= DRAW_MAX_ZERO_WIDTH) { i += nb; continue; }
+      zero_run++;
+    } else {
+      zero_run = 0;
+    }
+    /* A character, its mark and both selection toggles, and the final toggle
+     * after the loop. */
+    drawbuf_ensure(p + nb + CTRL_MARK_BYTES + 10);
     int sel = has_sel && dcol >= sel0 && dcol < sel1;
     if (sel != in_sel) {
       if (sel) { memcpy(drawbuf + p, "\x1b[7m", 4); p += 4; }
@@ -1970,7 +2032,7 @@ static void editor_draw_status_bar(struct abuf *ab) {
   int charcol = (E.cy < E.numrows)
       ? editor_row_cx_to_charcol(&E.row[E.cy], E.cx) : 0;
   int rlen = E.sel_active
-      ? snprintf(rstatus, sizeof(rstatus), "Ln %d, Col %d  Sel %d",
+      ? snprintf(rstatus, sizeof(rstatus), "Ln %d, Col %d  Sel %zu",
           E.cy + 1, charcol + 1, selection_bytes())
       : snprintf(rstatus, sizeof(rstatus), "Ln %d, Col %d",
           E.cy + 1, charcol + 1);
@@ -2662,6 +2724,7 @@ static int editor_fill_rows(FILE *fp) {
   size_t linecap = 0;
   ssize_t linelen;
   int any = 0, had_final_nl = 1, default_crlf = 0, have_default = 0;
+  loading_rows = 1;
   while ((linelen = getline(&line, &linecap, fp)) != -1) {
     any = 1;
     /* Whether this line -- so, once the loop ends, the last line -- carried a
@@ -2679,11 +2742,11 @@ static int editor_fill_rows(FILE *fp) {
       default_crlf = line_crlf;  /* style for breaks added later by editing */
       have_default = 1;
     }
-    if (linelen > INT_MAX - 1) die("line too long");
     editor_insert_row(E.numrows, line, (size_t)linelen);
     E.row[E.numrows - 1].crlf = line_crlf;
   }
   free(line);
+  loading_rows = 0;
   /* getline returns -1 for a read error as well as at end of file. Taking an
    * error for the end would present a partial buffer as the whole file, and
    * the next save would truncate the file on disk. */
@@ -3297,11 +3360,8 @@ static void editor_process_keypress(void) {
        * below). Ctrl-C only reaches here because raw mode clears ISIG. */
       if (E.sel_active) {
         int n = 0;
-        char *s = selection_dup(&n);
-        clipboard_set(s, n);
-        free(s);
-        clipboard_sync_system();
-        editor_set_status_message("Copied %d bytes", n);
+        if (selection_copy(&n))
+          editor_set_status_message("Copied %d bytes", n);
       }
       break;
     }
@@ -3310,12 +3370,10 @@ static void editor_process_keypress(void) {
       /* Cut: copy then delete the selection (one undo step). */
       if (E.sel_active) {
         int n = 0;
-        char *s = selection_dup(&n);
-        clipboard_set(s, n);
-        free(s);
-        clipboard_sync_system();
-        selection_delete();
-        editor_set_status_message("Cut %d bytes", n);
+        if (selection_copy(&n)) {
+          selection_delete();
+          editor_set_status_message("Cut %d bytes", n);
+        }
       }
       break;
 

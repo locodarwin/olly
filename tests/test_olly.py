@@ -1447,6 +1447,65 @@ def test_control_bytes(tmpdir):
           b"\xc2\x9b" in shown(b"x\n", ["\x06", b"\xc2\x9b", 0.1]), False)
 
 
+# ------------------------------------------------------- very long lines ----
+
+def write_line(path, prefix, unit, count):
+    """A one-line file holding `count` copies of `unit`, written in blocks."""
+    block = unit * (1 << 20)
+    with open(path, "wb") as fh:
+        fh.write(prefix)
+        while count >= 1 << 20:
+            fh.write(block)
+            count -= 1 << 20
+        fh.write(unit * count)
+        fh.write(b"\n")
+
+
+def test_huge_lines(tmpdir):
+    print("\nvery long lines: sizes that overflow an int are handled, not "
+          "written past")
+    path = os.path.join(tmpdir, "huge.txt")
+
+    # 171 MiB of combining marks: the row buffer's old size, 12 bytes for each
+    # byte in the line, passed INT_MAX and the marks went past its end.
+    write_line(path, b"x\n", b"\xcc\x80", 178956970 // 2)
+    size = os.path.getsize(path)
+    out, st = run([OLLY, path], [1.5], status=True, settle=1.0)
+    check("a huge line of marks opens without crashing",
+          os.WIFSIGNALED(st) and os.WTERMSIG(st) == signal.SIGKILL, True)
+    check("the status bar draws", b"2 lines" in out, True)
+    check("marks drawn on one cell are capped",
+          out.count(b"\xcc\x80"), 32)
+    out, st = run([OLLY, path], [1.5, SAVE, 2.0], status=True)
+    check("that file still saves in full", os.path.getsize(path), size)
+
+    # Tabs whose expanded size wraps to a tiny positive number. Chosen bytes
+    # come first, because they used to be the bytes written past the allocation.
+    recovery = recovery_path(path)
+    write_line(path, b"AAAAAAAA", b"\t", (2 ** 32 - 8) // 8)
+    size = os.path.getsize(path)
+    with open(recovery, "wb") as fh:
+        fh.write(b"unsaved work\n")
+    out, st = run([OLLY, path], [3.0], status=True, settle=0.5)
+    check("tabs wrapping the render size are refused",
+          os.WIFEXITED(st) and os.WEXITSTATUS(st), 1)
+    check("the refusal says why", b"line too long" in out, True)
+    check("the file is left alone", os.path.getsize(path), size)
+    with open(recovery, "rb") as fh:
+        check("existing recovery data is not overwritten", fh.read(),
+              b"unsaved work\n")
+    os.unlink(recovery)
+
+    # Fewer tabs, where the size went negative instead and render stayed NULL.
+    write_line(path, b"", b"\t", 1 << 28)
+    out, st = run([OLLY, path], [2.0], status=True, settle=0.5)
+    check("tabs turning the render size negative are refused",
+          os.WIFEXITED(st) and os.WEXITSTATUS(st), 1)
+    check("a refused load writes no recovery file",
+          os.path.exists(recovery), False)
+    os.unlink(path)
+
+
 def main():
     global OLLY
     OLLY = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./olly")
@@ -1461,6 +1520,7 @@ def main():
         test_utf8(tmpdir)
         test_wide(tmpdir)
         test_control_bytes(tmpdir)
+        test_huge_lines(tmpdir)
         test_status_col(tmpdir)
         test_selection(tmpdir)
         test_clipboard(tmpdir)

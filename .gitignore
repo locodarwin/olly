@@ -2,6 +2,7 @@ olly
 *.o
 olly_asan
 olly_vuln
+tests/limits
 *.olly-recover
 olly-recover.*
 __pycache__/
