@@ -1813,6 +1813,66 @@ def test_directory_refused(tmpdir):
     check("opening a directory exits with an error",
           os.WIFEXITED(st) and os.WEXITSTATUS(st) == 1, True)
 
+    print("\nrobustness: only regular files open")
+    wait = 0.2
+
+    def exits_with_error(argv_file):
+        out, st = run([OLLY, argv_file], [wait], status=True, settle=0.2)
+        return os.WIFEXITED(st) and os.WEXITSTATUS(st) == 1, out
+
+    fifo = os.path.join(d, "afifo")
+    os.mkfifo(fifo)
+    ended, out = exits_with_error(fifo)
+    check("a FIFO is refused instead of hanging", ended, True)
+    check("and says why", b"Not a regular file" in out, True)
+    link = os.path.join(d, "alink")
+    os.symlink(fifo, link)
+    check("so is a symlink to one", exits_with_error(link)[0], True)
+    check("so is an endless device", exits_with_error("/dev/zero")[0], True)
+    check("so is an empty one", exits_with_error("/dev/null")[0], True)
+
+    good = os.path.join(d, "real.txt")
+    with open(good, "w") as fh:
+        fh.write("real body\n")
+    os.symlink(good, os.path.join(d, "goodlink"))
+    out, st = run([OLLY, os.path.join(d, "goodlink")], [], status=True)
+    check("a symlink to a regular file still opens", b"real body" in out, True)
+
+    # Picking one in the dialog keeps the session and the current buffer.
+    browse = tempfile.mkdtemp(dir=tmpdir)
+    os.mkfifo(os.path.join(browse, "afifo"))
+    secret = os.path.join(browse, "noperm")
+    with open(secret, "w") as fh:
+        fh.write("x\n")
+    os.chmod(secret, 0)
+    OPEN = "\x0f"
+    cwd = os.getcwd()
+    os.chdir(browse)
+    try:
+        for label, keys, want in [
+                ("a FIFO", [OPEN, wait, DOWN, "\r", wait], b"Not a regular file"),
+                ("an unreadable file", [OPEN, wait, DOWN, DOWN, "\r", wait],
+                 b"Permission denied")]:
+            if label == "an unreadable file" and os.geteuid() == 0:
+                continue
+            out, st = run([OLLY, good], keys, status=True)
+            check("%s in the dialog doesn't end the session" % label,
+                  os.WIFSIGNALED(st), True)
+            check("and says why", b"Can't open" in out and want in out, True)
+            check("and the buffer stays", b"real body" in out, True)
+            run([OLLY, good], keys + ["X", SAVE, wait])
+            with open(good) as fh:
+                check("and saves go to the same file", fh.read(), "Xreal body\n")
+            with open(good, "w") as fh:
+                fh.write("real body\n")
+    finally:
+        os.chdir(cwd)
+
+    if os.geteuid() != 0:
+        ended, out = exits_with_error(secret)
+        check("an unreadable file named at startup is refused", ended, True)
+        check("and says why", b"Permission denied" in out, True)
+
 
 # ---------------------------------------------------------------- undo ----
 

@@ -168,20 +168,21 @@ static void ab_append_fill(struct abuf *ab, char c, int n) {
   ab->len += (size_t)n;
 }
 
-/* The message can hold a file name picked in the open dialog, so it is cleaned
- * like everything else bound for the terminal. errno is captured first because
- * the recovery write can overwrite it before perror reads it. */
-static _Noreturn void die(const char *s) {
-  int saved_errno = errno;
+/* The message can hold a file name, so it is cleaned like everything else bound
+ * for the terminal. */
+static _Noreturn void die_reason(const char *s, const char *why) {
   char shown[PATH_MAX];
   write_recovery_file();
   write_all(STDOUT_FILENO, "\x1b[2J", 4);
   write_all(STDOUT_FILENO, "\x1b[H", 3);
   snprintf(shown, sizeof(shown), "%s", s);
   sanitize_text(shown);
-  errno = saved_errno;
-  perror(shown);
+  fprintf(stderr, "%s: %s\n", shown, why);
   exit(1);
+}
+
+static _Noreturn void die(const char *s) {
+  die_reason(s, strerror(errno));
 }
 
 /* A buffer that cannot be represented is refused rather than left to overflow
@@ -3147,26 +3148,50 @@ static int editor_fill_rows(FILE *fp) {
   return 0;
 }
 
-static void editor_open(char *filename) {
+/* Open a file for reading into the buffer. Returns NULL with *why NULL for a
+ * file that doesn't exist, and NULL with *why set for one that can't be edited.
+ *
+ * Only regular files qualify. O_NONBLOCK is what makes it safe to find out:
+ * opening a FIFO with no writer otherwise blocks forever, with Ctrl-C disabled.
+ * A device could have no end to read. */
+static FILE *editor_open_file(const char *filename, const char **why) {
+  *why = NULL;
+  int fd = open(filename, O_RDONLY | O_NONBLOCK | O_NOCTTY | O_CLOEXEC);
+  if (fd == -1) {
+    if (errno != ENOENT) *why = strerror(errno);
+    return NULL;
+  }
+  struct stat st;
+  if (fstat(fd, &st) == -1) *why = strerror(errno);
+  else if (S_ISDIR(st.st_mode)) *why = strerror(EISDIR);
+  else if (!S_ISREG(st.st_mode)) *why = "Not a regular file";
+  else if (fcntl(fd, F_SETFL, 0) == -1) *why = strerror(errno);
+  FILE *fp = NULL;
+  if (*why == NULL) {
+    fp = fdopen(fd, "r");
+    if (fp == NULL) *why = strerror(errno);
+  }
+  if (fp == NULL) close(fd);
+  return fp;
+}
+
+/* Make filename this buffer's file, reading it from fp. A NULL fp is a file that
+ * doesn't exist yet, which opens as an empty clean buffer. */
+static void editor_take_file(const char *filename, FILE *fp) {
+  char *name = xstrdup(filename);
   free(E.filename);
-  E.filename = xstrdup(filename);
+  E.filename = name;
   build_recovery_path();
   have_disk_mtime = 0;
 
-  FILE *fp = fopen(filename, "r");
-  if (!fp) {
-    /* A missing file opens as an empty clean buffer. The dirty/snapshot
-     * reset matters from mid-session too: after switching files the stale
-     * snapshot of the previous buffer must not leak into this one. */
-    if (errno == ENOENT) {
-      E.dirty = 0;
-      saved_snapshot_take();
-      return;
-    }
-    die("fopen");
+  if (fp == NULL) {
+    /* The dirty/snapshot reset matters from mid-session too: after switching
+     * files the stale snapshot of the previous buffer must not leak into this
+     * one. */
+    E.dirty = 0;
+    saved_snapshot_take();
+    return;
   }
-  /* The error refusal also covers a directory, which used to open as an
-   * empty buffer that could never be saved. */
   if (editor_fill_rows(fp) == -1) die(filename);
   /* fstat on the still-open descriptor, not a path-based stat after close:
    * the file could otherwise be replaced between the two calls, baselining
@@ -3179,6 +3204,15 @@ static void editor_open(char *filename) {
   fclose(fp);
   E.dirty = 0;
   saved_snapshot_take();
+}
+
+/* The file named at startup. If it can't be edited there is nothing to fall back
+ * on, so it ends the program. */
+static void editor_open(const char *filename) {
+  const char *why;
+  FILE *fp = editor_open_file(filename, &why);
+  if (why != NULL) die_reason(filename, why);
+  editor_take_file(filename, fp);
 }
 
 static int recovery_target_matches(void) {
@@ -3668,6 +3702,17 @@ static char *editor_open_dialog(void) {
  * one -- rows, cursor, selection, undo history, line-ending flags -- goes
  * with it. The caller guarantees no unsaved changes. */
 static void editor_switch_file(char *path) {
+  /* Open it before letting go of anything, so that a file picked but not usable
+   * leaves the current buffer in place rather than ending the session. */
+  const char *why;
+  FILE *fp = editor_open_file(path, &why);
+  if (why != NULL) {
+    const char *base = strrchr(path, '/');
+    editor_set_status_message("Can't open %s: %s", base ? base + 1 : path, why);
+    free(path);
+    return;
+  }
+
   int i;
   for (i = 0; i < E.numrows; i++) editor_free_row(&E.row[i]);
   E.numrows = 0;
@@ -3680,7 +3725,7 @@ static void editor_switch_file(char *path) {
   editor_free_undo_redo();
   E.eol_crlf = 0;
   E.final_newline = 1;
-  editor_open(path);
+  editor_take_file(path, fp);
   free(path);
   const char *display_name = E.filename ? strrchr(E.filename, '/') : NULL;
   display_name = display_name ? display_name + 1 :

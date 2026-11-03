@@ -53,7 +53,7 @@ All this in a single C file with zero external dependencies.
   with unsaved changes, the buffer is written to a private recovery file under
   `~/.local/state/olly`, and the next open offers to restore it.
 - **Open anything**: never errors on a missing file; it simply starts an
-  empty buffer.
+  empty buffer. FIFOs and devices are refused, since they may never end.
 - **Open-file dialog**: `Ctrl-O` opens a directory browser so you can browse
   to a file instead of relaunching; it replaces the current buffer (unsaved
   changes are refused first).

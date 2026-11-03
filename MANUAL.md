@@ -283,6 +283,10 @@ changes — save first, and the status bar tells you so. Olly still edits one
 file at a time: opening another file discards the previous buffer along with
 its undo history, and touches nothing on disk.
 
+Only regular files can be opened. If you pick a FIFO, a device or a file you
+can't read, the status bar says why and your current buffer stays as it was. Named
+on the command line, such a file makes Olly exit with the reason.
+
 ## Saving and Quitting
 
 | Key | Action |
