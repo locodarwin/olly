@@ -695,6 +695,38 @@ def test_utf8(tmpdir):
           found.startswith("Found"), True)
 
 
+def test_stray_utf8_movement(tmpdir):
+    print("\nutf-8: stray bytes are one character each, in both directions")
+    runs = b"\x80\x80a\n"
+    check("Right moves past stray bytes",
+          edit_bytes(tmpdir, runs, [RIGHT, RIGHT, "X", SAVE]), b"\x80\x80Xa\n")
+    check("Right moves past one at a time",
+          edit_bytes(tmpdir, runs, [RIGHT, "X", SAVE]), b"\x80X\x80a\n")
+    check("Left moves back one at a time",
+          edit_bytes(tmpdir, runs, [END, LEFT, LEFT, "X", SAVE]), b"\x80X\x80a\n")
+    check("Backspace removes one stray byte",
+          edit_bytes(tmpdir, b"a\x80\x80\n", [END, "\x7f", SAVE]), b"a\x80\n")
+    check("Delete removes one stray byte",
+          edit_bytes(tmpdir, b"\x80\x80a\n", ["\x1b[3~", SAVE]), b"\x80a\n")
+    check("a truncated character is single bytes going back",
+          edit_bytes(tmpdir, b"\xe3\x81\n", [END, LEFT, "X", SAVE]), b"\xe3X\x81\n")
+    check("and going forward",
+          edit_bytes(tmpdir, b"\xe3\x81\n", [RIGHT, "X", SAVE]), b"\xe3X\x81\n")
+    mixed = "é".encode() + b"\x80\n"
+    check("a stray byte after a real character stays separate going back",
+          edit_bytes(tmpdir, mixed, [END, LEFT, "X", SAVE]),
+          "é".encode() + b"X\x80\n")
+    check("and the real character is still whole",
+          edit_bytes(tmpdir, mixed, [END, LEFT, LEFT, "X", SAVE]),
+          b"X" + mixed)
+    check("real characters still move whole",
+          edit_bytes(tmpdir, "aあb\n".encode(), [END, LEFT, LEFT, "X", SAVE]),
+          "aXあb\n".encode())
+    check("moving down still lands on a character boundary",
+          edit_bytes(tmpdir, "ab\nあ\n".encode(), [RIGHT, DOWN, "X", SAVE]),
+          "ab\nXあ\n".encode())
+
+
 # ------------------------------------------------- wide-char rendering ----
 
 def test_wide(tmpdir):
@@ -2224,6 +2256,7 @@ def main():
         test_keys(tmpdir)
         test_tab(tmpdir)
         test_utf8(tmpdir)
+        test_stray_utf8_movement(tmpdir)
         test_wide(tmpdir)
         test_control_bytes(tmpdir)
         test_huge_lines(tmpdir)

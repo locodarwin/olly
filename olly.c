@@ -243,12 +243,18 @@ static int utf8_char_bytes(const char *s, int size, int i) {
   return n;
 }
 
-/* Start index of the character before index i. */
+/* Start index of the character before index i, seen the same way moving forward
+ * sees it. A lead byte only counts if its sequence ends exactly at i. Anything
+ * else is a stray byte, one character by itself. */
 static int utf8_prev(const char *s, int i) {
   if (i <= 0) return 0;
-  int j = i - 1;
-  while (j > 0 && utf8_is_cont((unsigned char)s[j])) j--;
-  return j;
+  int j;
+  for (j = i - 1; j >= 0 && j >= i - 4; j--) {
+    if (utf8_is_cont((unsigned char)s[j])) continue;
+    if (j + utf8_char_bytes(s, i, j) == i) return j;
+    break;
+  }
+  return i - 1;
 }
 
 /* Decode the character at index i to a code point, and report its byte length.
@@ -1670,10 +1676,13 @@ static void editor_move_cursor(int key) {
   if (row) {
     if (E.cx > row->size) E.cx = row->size;
     /* A vertical move can land the byte offset inside a character on the new
-     * line; step back to the character boundary. */
-    while (E.cx > 0 && E.cx < row->size &&
-           utf8_is_cont((unsigned char)row->chars[E.cx]))
-      E.cx = utf8_prev(row->chars, E.cx);
+     * line; step back to the character boundary. Only a vertical move: a move
+     * along the line is already on a boundary, even on a stray byte, and stepping
+     * back from one left Right stuck there. */
+    if (key == ARROW_UP || key == ARROW_DOWN)
+      while (E.cx > 0 && E.cx < row->size &&
+             utf8_is_cont((unsigned char)row->chars[E.cx]))
+        E.cx = utf8_prev(row->chars, E.cx);
   } else {
     E.cx = 0;
   }
