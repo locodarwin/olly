@@ -355,6 +355,34 @@ def test_goto_line(tmpdir):
 
 # ------------------------------------------------------------- replace ----
 
+def test_replace_ends_redo(tmpdir):
+    print("\nreplace: an edit ends what could be redone")
+    # Redo records written before a replace describe text that has since
+    # changed. Replaying one left the cursor past the end of the row, and the
+    # next redraw read out of bounds.
+    shrink = [REPLACE, "abcdef", "\r", "z", "\r", "a", "\r", 0.1]
+    check("replace-all discards redo",
+          edit(tmpdir, "abcdef\n", [END, "X", UNDO] + shrink + [REDO, SAVE]),
+          "z\n")
+    check("and the keys after it still edit sensibly",
+          edit(tmpdir, "abcdef\n",
+               [END, "X", UNDO] + shrink + [REDO, "\x7f", "Q", SAVE]), "Q\n")
+    check("replace-next discards redo too",
+          edit(tmpdir, "abcdef\n",
+               [END, "X", UNDO, HOME, REPLACE, "abcdef", "\r", "z", "\r", "n", "\r",
+                0.1, REDO, SAVE]), "z\n")
+    check("a replace that finds nothing leaves redo alone",
+          edit(tmpdir, "abc\n",
+               [END, "X", UNDO, REPLACE, "nope", "\r", "z", "\r", "a", "\r",
+                0.1, REDO, SAVE]), "abcX\n")
+    check("the replace itself can still be undone",
+          edit(tmpdir, "abcdef\n",
+               [END, "X", UNDO] + shrink + [UNDO, SAVE]), "abcdef\n")
+    check("and redone",
+          edit(tmpdir, "abcdef\n",
+               [END, "X", UNDO] + shrink + [UNDO, REDO, SAVE]), "z\n")
+
+
 def test_replace(tmpdir):
     print("\nreplace: Ctrl-R replaces the next match or every match")
     check("replace next only touches the first match",
@@ -1869,6 +1897,7 @@ def main():
         test_char_aligned_search(tmpdir)
         test_goto_line(tmpdir)
         test_replace(tmpdir)
+        test_replace_ends_redo(tmpdir)
         test_save(tmpdir)
         test_save_respects_file(tmpdir)
         test_external_change(tmpdir)

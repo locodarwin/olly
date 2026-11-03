@@ -2508,6 +2508,10 @@ static void editor_replace(void) {
   while (editor_search_string(query, qlen, 1, 0, sweep)) {
     if (!grouped) {
       undo_group_begin();
+      /* Like any edit, this ends what could be redone: those records describe
+       * text that is about to change, and replaying them would put the cursor
+       * past the end of a row. */
+      clear_redo();
       grouped = 1;
     }
 
