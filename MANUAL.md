@@ -340,9 +340,15 @@ normally.
 
 If Olly is killed by one of those signals, or exits because it ran out of
 memory, and the buffer had unsaved changes, it writes what was in the buffer
-to a recovery file before it goes. The recovery file sits next to the file you
-were editing, named after it with a `.olly-recover` suffix (for an unnamed
-buffer it is `olly-recover.<pid>` in the current directory).
+to a recovery file before it goes. Recovery files are kept in
+`$XDG_STATE_HOME/olly/recovery`, or `~/.local/state/olly/recovery` if that isn't
+set, readable only by you. An unnamed buffer's file is `olly-<pid>.recover`. A
+file you were editing gets `olly-<hash>.recover`, plus a `.meta` file holding the
+path it belongs to.
+
+Olly creates those directories itself, and both must be yours with no access for
+anyone else. If they aren't, or there is no `HOME`, recovery is off and the status
+bar says so when Olly starts.
 
 The next time you open that file, Olly notices the recovery file and asks:
 
@@ -354,7 +360,7 @@ what is on disk. Any other key continues with the file as it is on disk.
 Either way the recovery file is then removed by the first successful save or
 `Ctrl-Q` quit, so decide at the prompt — after that the data is gone. (This
 prompt only covers named files; for an unnamed buffer, inspect the
-`olly-recover.<pid>` file yourself and rename it over whatever it belongs to.)
+`olly-<pid>.recover` file yourself and rename it over whatever it belongs to.)
 
 After saving, the undo history is kept, but the dirty flag is cleared.
 

@@ -1159,6 +1159,113 @@ def test_recovery_prompt(tmpdir):
           body, "rescued\n")
 
 
+def test_recovery_location(tmpdir):
+    print("\nrecovery: the real location, without the test override")
+    base = tempfile.mkdtemp(dir=tmpdir)
+
+    def with_env(home, state, fn):
+        saved = {k: os.environ.get(k)
+                 for k in ("HOME", "XDG_STATE_HOME", "OLLY_RECOVERY_DIR")}
+        os.environ.update(HOME=home, XDG_STATE_HOME=state, OLLY_RECOVERY_DIR="")
+        try:
+            return fn()
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def files_under(root):
+        return sorted(os.path.relpath(os.path.join(r, f), root)
+                      for r, _, fs in os.walk(root) for f in fs)
+
+    def mode(path):
+        return os.stat(path).st_mode & 0o777
+
+    def crash_and_restore(label, home, state, root, rel_dir):
+        path = os.path.join(base, label + ".txt")
+        with open(path, "w") as fh:
+            fh.write("on disk\n")
+
+        def go():
+            run_until_signal([OLLY, path], signal.SIGTERM, keys=["SAVED-"])
+            found = files_under(root)
+            check("%s: a crash leaves recovery files" % label,
+                  [os.path.dirname(f) for f in found], [rel_dir, rel_dir])
+            if found:
+                rec = os.path.join(root, found[0])
+                check("%s: the recovery file is private" % label, mode(rec), 0o600)
+                check("%s: its directory is private" % label,
+                      mode(os.path.dirname(rec)), 0o700)
+            out = run([OLLY, path], ["r", 0.1, SAVE, 0.2])
+            check("%s: the next open offers it" % label, b"R = restore" in out, True)
+            with open(path) as fh:
+                check("%s: restoring brings the work back" % label,
+                      fh.read(), "SAVED-on disk\n")
+            check("%s: saving clears it" % label, files_under(root), [])
+        with_env(home, state, go)
+
+    recovery_rel = os.path.join(".local", "state", "olly", "recovery")
+
+    # The usual setup, and what used to turn recovery off.
+    home = os.path.join(base, "h755")
+    os.makedirs(os.path.join(home, ".local", "state"))
+    os.chmod(home, 0o700)
+    os.chmod(os.path.join(home, ".local"), 0o755)
+    os.chmod(os.path.join(home, ".local", "state"), 0o755)
+    crash_and_restore("state755", home, "", home, recovery_rel)
+    check("an existing parent directory keeps its mode",
+          mode(os.path.join(home, ".local", "state")), 0o755)
+
+    # Nothing there yet, under a home that isn't private itself.
+    home = os.path.join(base, "fresh")
+    os.makedirs(home)
+    os.chmod(home, 0o755)
+    crash_and_restore("fresh", home, "", home, recovery_rel)
+    check("a home directory keeps its mode", mode(home), 0o755)
+
+    state = os.path.join(base, "xdg")
+    os.makedirs(state)
+    os.chmod(state, 0o755)
+    crash_and_restore("xdg", os.path.join(base, "unused"), state, state,
+                      os.path.join("olly", "recovery"))
+
+    # Olly's own directories must still be private, and not silently.
+    home = os.path.join(base, "public")
+    public = os.path.join(home, ".local", "state", "olly")
+    os.makedirs(public)
+    os.chmod(public, 0o755)
+    path = os.path.join(base, "public.txt")
+    with open(path, "w") as fh:
+        fh.write("x\n")
+
+    def public_dir():
+        out = run([OLLY, path], [])
+        check("a non-private recovery directory is reported",
+              b"Crash recovery off, needs mode 700" in out, True)
+        run_until_signal([OLLY, path], signal.SIGTERM, keys=["X"])
+        check("and is not written to", files_under(home), [])
+        check("or changed", mode(public), 0o755)
+    with_env(home, "", public_dir)
+
+    def nowhere():
+        out = run([OLLY, path], [])
+        check("having nowhere to keep recovery files is reported",
+              b"Crash recovery off: no HOME" in out, True)
+    with_env("", "", nowhere)
+
+    home = os.path.join(base, "normal")
+    os.makedirs(home)
+
+    def normal():
+        out = run([OLLY, path], [])
+        check("no warning when recovery works",
+              b"Crash recovery off" in out, False)
+        check("and the usual help line shows", b"HELP:" in out, True)
+    with_env(home, "", normal)
+
+
 # ------------------------------------------------------------ command ----
 
 def test_cli_args(tmpdir):
@@ -1668,6 +1775,7 @@ def main():
         test_signals(tmpdir)
         test_recovery(tmpdir)
         test_recovery_prompt(tmpdir)
+        test_recovery_location(tmpdir)
         test_cli_args(tmpdir)
         test_open_dialog(tmpdir)
         test_directory_refused(tmpdir)

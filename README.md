@@ -48,7 +48,8 @@ All this in a single C file with zero external dependencies.
   name, show as a `?` instead of reaching your terminal, so opening a file can't
   send it commands.
 - **Crash recovery**: if a signal or an out-of-memory condition kills Olly
-  with unsaved changes, the buffer is written to a `.olly-recover` file.
+  with unsaved changes, the buffer is written to a private recovery file under
+  `~/.local/state/olly`, and the next open offers to restore it.
 - **Open anything**: never errors on a missing file; it simply starts an
   empty buffer.
 - **Open-file dialog**: `Ctrl-O` opens a directory browser so you can browse

@@ -515,6 +515,25 @@ static int write_all(int fd, const void *p0, size_t n) {
 static char recovery_path[PATH_MAX + 64];
 static char recovery_meta_path[PATH_MAX + 64];
 
+/* Create whatever is missing on the way to dir. Directories that already exist
+ * are not ours to judge: ~/.local/state is usually 755, and requiring it to be
+ * private turned recovery off without a word. The privacy that matters is on the
+ * directories holding the recovery files themselves. */
+static int make_parent_dirs(const char *dir) {
+  char path[PATH_MAX];
+  struct stat st;
+  char *p;
+  if (snprintf(path, sizeof(path), "%s", dir) >= (int)sizeof(path)) return -1;
+  for (p = path + 1; *p != '\0'; p++) {
+    if (*p != '/') continue;
+    *p = '\0';
+    if (stat(path, &st) == -1 && mkdir(path, 0700) == -1 && errno != EEXIST)
+      return -1;
+    *p = '/';
+  }
+  return 0;
+}
+
 static int ensure_private_dir(const char *dir) {
   struct stat st;
   if (stat(dir, &st) == 0)
@@ -522,13 +541,7 @@ static int ensure_private_dir(const char *dir) {
         (st.st_mode & 0077) == 0 ? 0 : -1;
   if (errno != ENOENT) return -1;
 
-  char parent[PATH_MAX];
-  snprintf(parent, sizeof(parent), "%s", dir);
-  char *slash = strrchr(parent, '/');
-  if (slash != NULL && slash != parent) {
-    *slash = '\0';
-    if (ensure_private_dir(parent) == -1) return -1;
-  }
+  if (make_parent_dirs(dir) == -1) return -1;
   if (mkdir(dir, 0700) == -1 && errno != EEXIST) return -1;
   if (stat(dir, &st) == -1 || !S_ISDIR(st.st_mode)) return -1;
   return st.st_uid == getuid() && (st.st_mode & 0077) == 0 ? 0 : -1;
@@ -552,16 +565,21 @@ static void recovery_set_meta_path(void) {
       recovery_path);
 }
 
+/* Why recovery_path is empty, for the warning shown at startup: the directory
+ * that could not be used, or empty if there was nowhere to look. */
+static char recovery_unusable_dir[PATH_MAX];
+
 static void build_recovery_path(void) {
   recovery_path[0] = '\0';
   recovery_meta_path[0] = '\0';
+  recovery_unusable_dir[0] = '\0';
   const char *test_dir = getenv("OLLY_RECOVERY_DIR");
   if (test_dir != NULL && *test_dir != '\0') {
     /* Test isolation hook: callers provide a private temporary directory,
      * while retaining the historical basename so existing recovery tests can
      * inspect the file directly. Production never uses this branch. */
     if (ensure_private_dir(test_dir) == -1) {
-      recovery_path[0] = '\0';
+      snprintf(recovery_unusable_dir, sizeof(recovery_unusable_dir), "%s", test_dir);
       return;
     }
     const char *name = E.filename ? strrchr(E.filename, '/') : NULL;
@@ -581,7 +599,6 @@ static void build_recovery_path(void) {
   else if (home != NULL && *home != '\0')
     snprintf(dir, sizeof(dir), "%s/.local/state/olly/recovery", home);
   else {
-    recovery_path[0] = '\0';
     return;
   }
 
@@ -591,12 +608,12 @@ static void build_recovery_path(void) {
   if (slash != NULL) {
     *slash = '\0';
     if (ensure_private_dir(parent) == -1) {
-      recovery_path[0] = '\0';
+      snprintf(recovery_unusable_dir, sizeof(recovery_unusable_dir), "%s", parent);
       return;
     }
   }
   if (ensure_private_dir(dir) == -1) {
-    recovery_path[0] = '\0';
+    snprintf(recovery_unusable_dir, sizeof(recovery_unusable_dir), "%s", dir);
     return;
   }
 
@@ -2959,7 +2976,7 @@ static int recovery_target_matches(void) {
  * continues with the on-disk file, and the stale recovery file is cleaned up
  * by the usual save/quit unlink exactly as it was before this prompt existed.
  * Only files named on the command line are offered: an anonymous buffer's
- * recovery file (olly-recover.PID) has no obvious owner to prompt for. */
+ * recovery file (olly-PID.recover) has no obvious owner to prompt for. */
 static void editor_check_recovery(void) {
   if (E.filename == NULL || recovery_path[0] == '\0') return;
   struct stat st;
@@ -3779,6 +3796,15 @@ int main(int argc, char *argv[]) {
 
   editor_set_status_message(
       "HELP: Ctrl-S = save | Ctrl-Q = quit | Ctrl-F = find | Ctrl-N = next | Ctrl-? = help");
+
+  /* Losing the safety net is worth more than the key reminder. */
+  if (recovery_path[0] == '\0') {
+    if (recovery_unusable_dir[0] != '\0')
+      editor_set_status_message("Crash recovery off, needs mode 700: %s",
+          recovery_unusable_dir);
+    else
+      editor_set_status_message("Crash recovery off: no HOME or XDG_STATE_HOME");
+  }
 
   /* May replace the HELP message and paint its own frame while it waits for
    * an answer. */
