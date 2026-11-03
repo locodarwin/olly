@@ -1207,6 +1207,21 @@ static void redo_push(struct uchange *u) {
   undo_stack_trim(U.redo, &U.redo_n, &U.redo_bytes);
 }
 
+/* Take the top record off a stack. It leaves that stack's byte count too: a count
+ * that only ever grew would hit the cap after enough undo and redo, and history
+ * would be evicted that was well within it. */
+static struct uchange *undo_pop(void) {
+  struct uchange *u = U.undo[--U.undo_n];
+  U.undo_bytes -= u->len + sizeof(struct uchange);
+  return u;
+}
+
+static struct uchange *redo_pop(void) {
+  struct uchange *u = U.redo[--U.redo_n];
+  U.redo_bytes -= u->len + sizeof(struct uchange);
+  return u;
+}
+
 static void clear_redo(void) {
   int i;
   for (i = 0; i < U.redo_n; i++) {
@@ -1345,14 +1360,14 @@ static void editor_undo(void) {
     editor_set_status_message("Nothing to undo");
     return;
   }
-  struct uchange *u = U.undo[--U.undo_n];
+  struct uchange *u = undo_pop();
   int group = u->group;
   uc_apply(u, 0);
   redo_push(u);
   /* Keep popping while the top of the stack belongs to the same group --
    * already in reverse push order, since both stacks are LIFO. */
   while (group != 0 && U.undo_n > 0 && U.undo[U.undo_n - 1]->group == group) {
-    u = U.undo[--U.undo_n];
+    u = undo_pop();
     uc_apply(u, 0);
     redo_push(u);
   }
@@ -1365,12 +1380,12 @@ static void editor_redo(void) {
     editor_set_status_message("Nothing to redo");
     return;
   }
-  struct uchange *u = U.redo[--U.redo_n];
+  struct uchange *u = redo_pop();
   int group = u->group;
   uc_apply(u, 1);
   undo_push(u);
   while (group != 0 && U.redo_n > 0 && U.redo[U.redo_n - 1]->group == group) {
-    u = U.redo[--U.redo_n];
+    u = redo_pop();
     uc_apply(u, 1);
     undo_push(u);
   }

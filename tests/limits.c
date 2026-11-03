@@ -88,6 +88,44 @@ int main(void) {
   E.numrows = 0;
   E.sel_active = 0;
 
+  puts("undo history counts each record once");
+  /* Below the 16 MB cap on every pass, unless moving a record between stacks
+   * counts it again. */
+  size_t big_len = 5u * 1024 * 1024;
+  char *big = xmalloc(big_len);
+  memset(big, 'x', big_len);
+  editor_insert_row(0, "", 0);
+  E.cy = 0;
+  E.cx = 0;
+  editor_insert_char('a');
+  U.locked = 1;
+  editor_insert_char('b');
+  struct uchange *bigu = uc_new(UC_INSERT, 0, E.cx, big, big_len);
+  bigu->cx0 = E.cx;
+  bigu->cx1 = E.cx + (int)big_len;
+  undo_push(bigu);
+  editor_row_insert_n(&E.row[0], E.cx, big, big_len);
+  E.cx += (int)big_len;
+  free(big);
+  int steps = U.undo_n;
+  size_t bytes = U.undo_bytes;
+  int cycle;
+  for (cycle = 0; cycle < 10; cycle++) {
+    editor_undo();
+    editor_redo();
+  }
+  check("no step is evicted by undo and redo", U.undo_n == steps);
+  check("the undo count is unchanged", U.undo_bytes == bytes);
+  check("the redo count is back to zero", U.redo_n == 0 && U.redo_bytes == 0);
+  editor_free_undo_redo();
+  editor_free_row(&E.row[0]);
+  free(E.row);
+  E.row = NULL;
+  E.numrows = 0;
+  E.rowcap = 0;
+  E.cx = 0;
+  E.cy = 0;
+
   puts("text bound for the terminal");
   check_clean("plain", "plain");
   check_clean("caf\xc3\xa9 \xe3\x81\x82 \xf0\x9f\x98\x80",
