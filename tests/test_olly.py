@@ -2073,6 +2073,50 @@ def write_line(path, prefix, unit, count):
         fh.write(b"\n")
 
 
+def run_until(argv, keys, needle, timeout=120):
+    """Run under a pty until `needle` appears, however long that takes: loading
+    a file this size is slow under a sanitizer on a busy machine, so a fixed wait
+    fails for no good reason. Returns (output, wait status), where a status of
+    None means it was still running and has been killed."""
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve(argv[0], argv, dict(os.environ, TERM="xterm"))
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    time.sleep(0.3)
+    for key in keys:
+        os.write(fd, key.encode())
+    out = b""
+    deadline = time.time() + timeout
+    open_fd = True
+    while needle not in out and open_fd and time.time() < deadline:
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                chunk = os.read(fd, 1 << 20)
+            except OSError:
+                chunk = b""
+            open_fd = bool(chunk)
+            out += chunk
+    # A moment for anything else in the same frame, or for it to exit.
+    settle = time.time() + 1.0
+    done, wstatus = 0, None
+    while time.time() < settle and not done:
+        if open_fd and select.select([fd], [], [], 0.05)[0]:
+            try:
+                chunk = os.read(fd, 1 << 20)
+            except OSError:
+                chunk = b""
+            open_fd = bool(chunk)
+            out += chunk
+        else:
+            done, wstatus = os.waitpid(pid, os.WNOHANG)
+    if not done:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        wstatus = None
+    os.close(fd)
+    return out, wstatus
+
+
 def test_huge_lines(tmpdir):
     print("\nvery long lines: sizes that overflow an int are handled, not "
           "written past")
@@ -2082,14 +2126,13 @@ def test_huge_lines(tmpdir):
     # byte in the line, passed INT_MAX and the marks went past its end.
     write_line(path, b"x\n", b"\xcc\x80", 178956970 // 2)
     size = os.path.getsize(path)
-    out, st = run([OLLY, path], [1.5], status=True, settle=1.0)
-    check("a huge line of marks opens without crashing",
-          os.WIFSIGNALED(st) and os.WTERMSIG(st) == signal.SIGKILL, True)
+    out, st = run_until([OLLY, path], [], b"2 lines")
+    check("a huge line of marks opens without crashing", st, None)
     check("the status bar draws", b"2 lines" in out, True)
     check("marks drawn on one cell are capped",
           out.count(b"\xcc\x80"), 32)
-    out, st = run([OLLY, path], [1.5, SAVE, 2.0], status=True)
-    check("that file still saves in full", os.path.getsize(path), size)
+    out, st = run_until([OLLY, path], ["X", SAVE], b"bytes written")
+    check("that file saves in full, with the edit", os.path.getsize(path), size + 1)
 
     # Tabs whose expanded size wraps to a tiny positive number. Chosen bytes
     # come first, because they used to be the bytes written past the allocation.
@@ -2098,9 +2141,9 @@ def test_huge_lines(tmpdir):
     size = os.path.getsize(path)
     with open(recovery, "wb") as fh:
         fh.write(b"unsaved work\n")
-    out, st = run([OLLY, path], [3.0], status=True, settle=0.5)
+    out, st = run_until([OLLY, path], [], b"line too long")
     check("tabs wrapping the render size are refused",
-          os.WIFEXITED(st) and os.WEXITSTATUS(st), 1)
+          st is not None and os.WIFEXITED(st) and os.WEXITSTATUS(st), 1)
     check("the refusal says why", b"line too long" in out, True)
     check("the file is left alone", os.path.getsize(path), size)
     with open(recovery, "rb") as fh:
@@ -2110,9 +2153,9 @@ def test_huge_lines(tmpdir):
 
     # Fewer tabs, where the size went negative instead and render stayed NULL.
     write_line(path, b"", b"\t", 1 << 28)
-    out, st = run([OLLY, path], [2.0], status=True, settle=0.5)
+    out, st = run_until([OLLY, path], [], b"line too long")
     check("tabs turning the render size negative are refused",
-          os.WIFEXITED(st) and os.WEXITSTATUS(st), 1)
+          st is not None and os.WIFEXITED(st) and os.WEXITSTATUS(st), 1)
     check("a refused load writes no recovery file",
           os.path.exists(recovery), False)
     os.unlink(path)
