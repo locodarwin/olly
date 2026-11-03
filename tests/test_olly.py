@@ -792,6 +792,46 @@ def test_selection(tmpdir):
 
 # -------------------------------------------------------- clipboard ----
 
+def test_selection_on_stray_bytes(tmpdir):
+    print("\nselection: deleting removes exactly what is selected, even when it "
+          "starts on a stray UTF-8 byte")
+    # Typing in front of a stray continuation byte leaves the cursor on it, so a
+    # selection can start there. Stepping back a character at a time jumped over
+    # that spot, then ate the text above and hung at the top of the file.
+    stray = b"\x80\n"
+    check("backspace removes the selection only",
+          edit_bytes(tmpdir, stray, ["a", SH_END, "\x7f", SAVE]), b"a\n")
+    check("delete removes the selection only",
+          edit_bytes(tmpdir, stray, ["a", SH_END, "\x1b[3~", SAVE]), b"a\n")
+    check("typing replaces the selection only",
+          edit_bytes(tmpdir, stray, ["a", SH_END, "Z", SAVE]), b"aZ\n")
+    check("cut removes the selection only",
+          edit_bytes(tmpdir, stray, ["a", SH_END, CUT, SAVE]), b"a\n")
+    check("the rows above are left alone",
+          edit_bytes(tmpdir, b"keep1\nkeep2\n\x80\n",
+                     [DOWN, DOWN, "a", SH_END, "\x7f", SAVE]),
+          b"keep1\nkeep2\na\n")
+    check("across rows, it stops at the anchor",
+          edit_bytes(tmpdir, b"\x80xx\nyy\n",
+                     ["a", SH_DOWN, "\x7f", SAVE]), b"ay\n")
+    check("undo restores it",
+          edit_bytes(tmpdir, stray, ["a", SH_END, "\x7f", UNDO, SAVE]),
+          b"a\x80\n")
+    check("redo removes it again",
+          edit_bytes(tmpdir, stray, ["a", SH_END, "\x7f", UNDO, REDO, SAVE]),
+          b"a\n")
+    check("the deletion is one undo step across rows",
+          edit_bytes(tmpdir, b"one\ntwo\nthree\n",
+                     [RIGHT, SH_DOWN, SH_DOWN, "\x7f", UNDO, SAVE]),
+          b"one\ntwo\nthree\n")
+    check("ordinary multibyte text is still removed whole",
+          edit_bytes(tmpdir, "aéb\n".encode(),
+                     [RIGHT, SH_RIGHT, "\x7f", SAVE]), b"ab\n")
+    check("selecting off the end of the file works",
+          edit_bytes(tmpdir, b"one\ntwo\n",
+                     [DOWN, SH_DOWN, "\x7f", SAVE]), b"one\n\n")
+
+
 def test_clipboard(tmpdir):
     print("\nclipboard: Ctrl-C/X/V copy, cut and paste the selection")
     sel_ab = [SH_RIGHT, SH_RIGHT]      # select "ab" from column 0
@@ -1887,6 +1927,7 @@ def main():
         test_huge_lines(tmpdir)
         test_status_col(tmpdir)
         test_selection(tmpdir)
+        test_selection_on_stray_bytes(tmpdir)
         test_clipboard(tmpdir)
         test_selection_highlight(tmpdir)
         test_osc52_clipboard(tmpdir)

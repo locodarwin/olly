@@ -1743,11 +1743,30 @@ static void clipboard_set(const char *s, int len) {
   E.clipsize = (len > 0) ? len : 0;
 }
 
-/* Delete the selected range, leaving the cursor at its start. Walks the far
- * end back to the near end with the tested single-character editor_delete_char
- * (which handles multibyte characters and line joins itself), so the selection
- * is always consumed on character boundaries. The whole run is one undo step.
- * No-op (just clears the selection) when it is empty. */
+/* Delete the bytes [from, E.cx) of the cursor's row, leaving the cursor at from. */
+static void delete_to_cursor(int from) {
+  if (from >= E.cx) return;
+  erow *row = &E.row[E.cy];
+  struct uchange *u = uc_new(UC_DELETE, E.cy, from, row->chars + from,
+                             (size_t)(E.cx - from));
+  u->back = 1;
+  u->cx0 = E.cx;
+  u->cy0 = E.cy;
+  u->cx1 = from;
+  u->cy1 = E.cy;
+  undo_push(u);
+  clear_redo();
+  editor_row_delete_n(row, from, E.cx - from);
+  E.cx = from;
+}
+
+/* Delete the selected range, leaving the cursor at its start. The whole run is
+ * one undo step. No-op (just clears the selection) when it is empty.
+ *
+ * It removes exact byte ranges rather than stepping back a character at a time
+ * until it reaches the anchor. With malformed UTF-8 the anchor can sit on a stray
+ * continuation byte, which such a step jumps straight over: the walk then ate the
+ * text before the selection, and spun forever at the top of the file. */
 static void selection_delete(void) {
   int ax, ay, bx, by;
   if (!selection_range(&ax, &ay, &bx, &by)) return;
@@ -1763,7 +1782,11 @@ static void selection_delete(void) {
     E.cy = by;
     E.cx = bx;
   }
-  while (!(E.cy == ay && E.cx == ax)) editor_delete_char();
+  while (E.cy > ay) {
+    delete_to_cursor(0);
+    editor_delete_char();  /* at column 0, this joins the row to the one above */
+  }
+  delete_to_cursor(ax);
   undo_group_end();
 }
 
