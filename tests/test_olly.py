@@ -1347,6 +1347,106 @@ def test_undo_cap(tmpdir):
           play(once * 3 + [UNDO, UNDO, UNDO, SAVE]), b"x x x\n")
 
 
+# ------------------------------------------------ control bytes on screen ----
+
+CTRL_MARK = b"\x1b[7m?\x1b[27m"
+
+
+def test_control_bytes(tmpdir):
+    print("\ncontrol bytes: a file can never send commands to the terminal")
+
+    def shown(body, keys=()):
+        path = os.path.join(tmpdir, "ctl.txt")
+        with open(path, "wb") as fh:
+            fh.write(body)
+        return run([OLLY, path], list(keys))
+
+    def col_at_end(body):
+        path = os.path.join(tmpdir, "ctlcol.txt")
+        with open(path, "wb") as fh:
+            fh.write(body)
+        return cursor_col(run([OLLY, path], [END]))
+
+    for label, body, forbidden in [
+            ("window title", b"a\x1b]0;PWNED\x07b\n", b"\x1b]0;"),
+            ("system clipboard", b"a\x1b]52;c;UFdORUQ=\x07b\n", b"\x1b]52"),
+            ("cursor move", b"a\x1b[5;5Hfake\n", b"\x1b[5;5H"),
+            ("terminal query", b"a\x1b[6nb\n", b"\x1b[6n"),
+            ("device control string", b"a\x1bP$qm\x1b\\b\n", b"\x1bP"),
+            ("bell", b"a\x07b\n", b"\x07"),
+            ("backspace", b"abc\x08\x08xy\n", b"\x08"),
+            ("carriage return", b"abc\rdef\n", b"abc\rdef"),
+            ("encoded C1 CSI", b"a\xc2\x9b31mb\n", b"\xc2\x9b"),
+            ("raw C1 CSI byte", b"a\x9b31mb\n", b"\x9b"),
+            ("overlong ESC", b"a\xc0\x9b[2Jb\n", b"\xc0\x9b"),
+            ("invalid lead hiding a C1 byte", b"a\xf8\x9b\x80\x80b\n", b"\xf8"),
+            ("DEL", b"a\x7fb\n", b"\x7f")]:
+        out = shown(body)
+        check("%s stays off the terminal" % label, forbidden in out, False)
+        check("%s is drawn as a mark" % label, CTRL_MARK in out, True)
+
+    check("a control byte shows as a one-cell mark in place",
+          b"a" + CTRL_MARK + b"b" in shown(b"a\x01b\n"), True)
+    check("a mark inside a selection is drawn in the opposite video",
+          b"\x1b[7ma\x1b[27m?\x1b[7m\x1b[27mb"
+          in shown(b"a\x01b\n", [SH_RIGHT, SH_RIGHT]), True)
+    check("no marks on ordinary text",
+          CTRL_MARK in shown("café あ é\tx\n".encode()), False)
+    check("ordinary UTF-8 reaches the terminal unchanged",
+          "café あ é".encode() in shown("café あ é\n".encode()), True)
+
+    # The cursor must line up with what is drawn: one column per mark.
+    check("cursor counts ESC as one column", col_at_end(b"a\x1b[31mb\n"), 8)
+    check("cursor counts NUL as one column", col_at_end(b"a\x00b\n"), 4)
+    check("cursor counts an overlong mark as one column",
+          col_at_end(b"a\xe0\x8c\x81b\n"), 4)
+    check("cursor counts stray bytes one column each",
+          col_at_end(b"a\xff\xfeb\n"), 5)
+
+    # Only the display changes: the file keeps every byte.
+    every_byte = bytes(b for b in range(256) if b != 10) + b"\n"
+    check("every byte value survives an edit and save",
+          edit_bytes(tmpdir, every_byte, ["Z", "\x7f", SAVE]), every_byte)
+
+    # File names are as hostile as file contents.
+    wd = os.path.join(tmpdir, "ctlnames")
+    subdir_name = "d\x1b]0;DIR\x07"
+    os.makedirs(os.path.join(wd, subdir_name))
+    name = "x\x1b]0;NAME\x07y"
+    with open(os.path.join(wd, name), "w") as fh:
+        fh.write("a\n")
+    with open(os.path.join(wd, subdir_name, "inner"), "w") as fh:
+        fh.write("a\n")
+    cwd = os.getcwd()
+    os.chdir(wd)
+    try:
+        status_bar = run([OLLY, name], [])
+        extra_arg = run([OLLY, "plain", name], [])
+        dialog = run([OLLY, "plain"], ["\x0f", 0.2])
+        into_dir = run([OLLY, "plain"], ["\x0f", 0.2, DOWN, "\r", 0.2])
+        opened = run([OLLY, "plain"], ["\x0f", 0.2, DOWN, DOWN, "\r", 0.2])
+        refused_dir = run([OLLY, subdir_name], [])
+    finally:
+        os.chdir(cwd)
+    check("a file name stays off the terminal in the status bar",
+          b"\x1b]0;" in status_bar, False)
+    check("the rest of that name still shows", b"x?]0;NAME?y" in status_bar, True)
+    check("a file name stays off the terminal in a warning",
+          b"\x1b]0;" in extra_arg, False)
+    check("file names stay off the terminal in the open dialog",
+          b"\x1b]0;" in dialog, False)
+    check("the open dialog still lists that name",
+          b"x?]0;NAME?y" in dialog, True)
+    check("a directory path stays off the terminal in the open dialog",
+          b"\x1b]0;" in into_dir, False)
+    check("the opened-file message stays clean", b"\x1b]0;" in opened, False)
+    check("a fatal error stays clean", b"\x1b]0;" in refused_dir, False)
+
+    # What is typed at a prompt is echoed on the message bar.
+    check("a prompt does not echo a C1 control",
+          b"\xc2\x9b" in shown(b"x\n", ["\x06", b"\xc2\x9b", 0.1]), False)
+
+
 def main():
     global OLLY
     OLLY = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./olly")
@@ -1360,6 +1460,7 @@ def main():
         test_tab(tmpdir)
         test_utf8(tmpdir)
         test_wide(tmpdir)
+        test_control_bytes(tmpdir)
         test_status_col(tmpdir)
         test_selection(tmpdir)
         test_clipboard(tmpdir)

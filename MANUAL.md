@@ -384,4 +384,9 @@ After saving, the undo history is kept, but the dirty flag is cleared.
   characters. Display width is honoured: East Asian wide characters take two
   columns, combining marks take none, so the cursor and horizontal scrolling
   stay aligned with what the terminal actually shows.
+- Control characters and malformed UTF-8 are never sent to the terminal, which
+  could act on them as commands. Each shows as a `?` in reverse video, one column
+  wide, and the file keeps its real bytes. File names get the same treatment,
+  shown as a plain `?`. Files in other encodings display this way too: Olly's
+  display is UTF-8, though saving still preserves them exactly.
 - The status bar shows the file name capped at 20 characters.

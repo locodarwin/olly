@@ -39,6 +39,9 @@ All this in a single C file with zero external dependencies.
 - **UTF-8-aware editing**: the cursor, `Backspace` and `Delete` move over
   whole characters, text round-trips as raw bytes, and display width is
   honoured so wide (CJK) and combining characters stay aligned on screen.
+- **Safe display**: control characters and malformed UTF-8, in a file or a file
+  name, show as a `?` instead of reaching your terminal, so opening a file can't
+  send it commands.
 - **Crash recovery**: if a signal or an out-of-memory condition kills Olly
   with unsaved changes, the buffer is written to a `.olly-recover` file.
 - **Open anything**: never errors on a missing file; it simply starts an

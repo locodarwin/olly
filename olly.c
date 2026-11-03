@@ -133,6 +133,7 @@ struct abuf {
 static _Noreturn void die(const char *s);
 static void editor_set_status_message(const char *fmt, ...) PRINTF_LIKE(1, 2);
 static void write_recovery_file(void);
+static void sanitize_text(char *s);
 
 /* Make room for `extra` more bytes. Capacity doubles, so a frame costs a few
  * reallocs in total; growing by exactly the appended length cost one realloc
@@ -160,11 +161,19 @@ static void ab_append_fill(struct abuf *ab, char c, int n) {
   ab->len += n;
 }
 
+/* The message can hold a file name picked in the open dialog, so it is cleaned
+ * like everything else bound for the terminal. errno is captured first because
+ * the recovery write can overwrite it before perror reads it. */
 static _Noreturn void die(const char *s) {
+  int saved_errno = errno;
+  char shown[PATH_MAX];
   write_recovery_file();
   write(STDOUT_FILENO, "\x1b[2J", 4);
   write(STDOUT_FILENO, "\x1b[H", 3);
-  perror(s);
+  snprintf(shown, sizeof(shown), "%s", s);
+  sanitize_text(shown);
+  errno = saved_errno;
+  perror(shown);
   exit(1);
 }
 
@@ -236,6 +245,40 @@ static uint32_t utf8_decode(const char *s, int size, int i, int *nbytes) {
   return cp;
 }
 
+/* Whether one decoded character is safe to send to a terminal as it stands.
+ * Refused: the C0 controls and DEL, the C1 controls (a terminal can act on them
+ * as CSI, OSC and so on, encoded or as raw high bytes), and anything that is not
+ * well-formed UTF-8: stray bytes, overlong forms that hide a control behind a
+ * longer encoding, surrogates, and values past U+10FFFF. */
+static int utf8_is_printable(unsigned char lead, uint32_t cp, int n) {
+  switch (n) {
+    case 1: return cp >= 0x20 && cp < 0x7F;
+    case 2: return cp >= 0xA0;
+    case 3: return cp >= 0x800 && (cp < 0xD800 || cp > 0xDFFF);
+    default: return lead <= 0xF4 && cp >= 0x10000 && cp <= 0x10FFFF;
+  }
+}
+
+/* Replace in place everything utf8_is_printable refuses with '?'. For strings
+ * bound for the terminal in places with no room for attributes: file names and
+ * messages. A string only ever gets shorter. */
+static void sanitize_text(char *s) {
+  int len = (int)strlen(s);
+  int i = 0, w = 0;
+  while (i < len) {
+    int nb;
+    uint32_t cp = utf8_decode(s, len, i, &nb);
+    if (utf8_is_printable((unsigned char)s[i], cp, nb)) {
+      memmove(s + w, s + i, (size_t)nb);
+      w += nb;
+    } else {
+      s[w++] = '?';
+    }
+    i += nb;
+  }
+  s[w] = '\0';
+}
+
 /* --- display width: how many terminal columns a code point occupies. Built
  * in rather than via wcwidth(), so it does not depend on the process locale
  * and the editor stays self-contained. Zero for combining marks, two for the
@@ -276,16 +319,16 @@ static int olly_wcwidth(uint32_t cp) {
     {0xFF00, 0xFF60}, {0xFFE0, 0xFFE6}, {0x1F300, 0x1F64F}, {0x1F900, 0x1F9FF},
     {0x20000, 0x3FFFD}
   };
-  if (cp == 0) return 0;
-  if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) return 1;  /* control: 1 cell */
   if (in_table(cp, zero, (int)(sizeof(zero) / sizeof(zero[0])))) return 0;
   if (in_table(cp, wide, (int)(sizeof(wide) / sizeof(wide[0])))) return 2;
   return 1;
 }
 
-/* Display columns of the character at index i (tabs are the caller's job). */
+/* Display columns of the character at index i (tabs are the caller's job). A
+ * character that cannot be printed is drawn as a one-column placeholder. */
 static int utf8_char_cols(const char *s, int size, int i, int *nbytes) {
   uint32_t cp = utf8_decode(s, size, i, nbytes);
+  if (!utf8_is_printable((unsigned char)s[i], cp, *nbytes)) return 1;
   return olly_wcwidth(cp);
 }
 
@@ -1754,6 +1797,15 @@ static int gutter_tilde_str(char *dst, int gutter_w) {
                   gutter_w - 3, "");
 }
 
+/* What a file's control byte or malformed sequence is drawn as: a '?' in the
+ * opposite video to its surroundings. The file's bytes must never reach the
+ * terminal, which would act on them: moving the cursor, repainting the screen,
+ * setting the title or the system clipboard. One column wide, so the alignment
+ * below holds, and the buffer itself keeps the real bytes. */
+#define CTRL_MARK "\x1b[7m?\x1b[27m"
+#define CTRL_MARK_SELECTED "\x1b[27m?\x1b[7m"
+#define CTRL_MARK_BYTES 10
+
 /* Draw one text row, honouring display width: horizontal scroll (coloff) and
  * the screen width are measured in columns, so a slice starts and ends on
  * character boundaries. A wide glyph split by either edge is dropped and the
@@ -1788,7 +1840,7 @@ static void editor_draw_text_row(struct abuf *ab, int y, erow *row,
   }
 
   /* Emit the visible slice, toggling reverse video at the selection edges.
-   * Worst case per character is one render glyph plus both escape sequences,
+   * Worst case per byte is a placeholder plus both escape sequences,
    * so size the buffer against the whole render length, not the visible width:
    * a run of zero-width combining marks can consume every column budget-free
    * iteration. */
@@ -1797,7 +1849,7 @@ static void editor_draw_text_row(struct abuf *ab, int y, erow *row,
   int text_cols = TEXT_COLS();
   char gnum[32];
   int gbytes = gutter_number_str(y + E.rowoff, gnum, gw);
-  drawbuf_ensure(gbytes + left_pad + rs * 12 + 16);
+  drawbuf_ensure(gbytes + left_pad + rs * 16 + 16);
   int p = 0;
   if (gbytes) {
     memcpy(drawbuf + p, gnum, (size_t)gbytes);
@@ -1809,7 +1861,10 @@ static void editor_draw_text_row(struct abuf *ab, int y, erow *row,
   int vis = left_pad;  /* visible columns emitted so far */
   int in_sel = 0;
   while (i < rs && vis < text_cols) {
-    int nb, w = utf8_char_cols(r, rs, i, &nb);
+    int nb;
+    uint32_t cp = utf8_decode(r, rs, i, &nb);
+    int printable = utf8_is_printable((unsigned char)r[i], cp, nb);
+    int w = printable ? olly_wcwidth(cp) : 1;
     if (vis + w > text_cols) break;  /* would overflow the right edge */
     int sel = has_sel && dcol >= sel0 && dcol < sel1;
     if (sel != in_sel) {
@@ -1817,8 +1872,13 @@ static void editor_draw_text_row(struct abuf *ab, int y, erow *row,
       else { memcpy(drawbuf + p, "\x1b[27m", 5); p += 5; }
       in_sel = sel;
     }
-    memcpy(drawbuf + p, r + i, (size_t)nb);
-    p += nb;
+    if (printable) {
+      memcpy(drawbuf + p, r + i, (size_t)nb);
+      p += nb;
+    } else {
+      memcpy(drawbuf + p, sel ? CTRL_MARK_SELECTED : CTRL_MARK, CTRL_MARK_BYTES);
+      p += CTRL_MARK_BYTES;
+    }
     vis += w;
     dcol += w;
     i += nb;
@@ -1890,9 +1950,18 @@ static void editor_draw_status_bar(struct abuf *ab) {
   ab_append(ab, rp, rplen);
   ab_append(ab, "\x1b[7m", 4);
   char status[80], rstatus[80];
-  int len = snprintf(status, sizeof(status), "%.20s - %d lines %s",
-      E.filename ? E.filename : "[No Name]", E.numrows,
-      E.dirty ? "(modified)" : "");
+  /* The name is capped at 20 bytes, backing off so as not to split a character. */
+  const char *shown_name = E.filename ? E.filename : "[No Name]";
+  int name_bytes = (int)strnlen(shown_name, 21);
+  if (name_bytes > 20) {
+    name_bytes = 20;
+    while (name_bytes > 0 && utf8_is_cont((unsigned char)shown_name[name_bytes]))
+      name_bytes--;
+  }
+  snprintf(status, sizeof(status), "%.*s - %d lines %s", name_bytes, shown_name,
+      E.numrows, E.dirty ? "(modified)" : "");
+  sanitize_text(status);
+  int len = (int)strlen(status);
   /* The character column: the Nth character in the line, not E.rx's
    * tab-stop- and glyph-width-aware display column, which jumps around
    * (a leading tab alone puts the display column at 9) and doesn't match
@@ -1991,6 +2060,8 @@ static void editor_set_status_message(const char *fmt, ...) {
   va_start(ap, fmt);
   vsnprintf(E.statusmsg, sizeof(E.statusmsg), fmt, ap);
   va_end(ap);
+  /* Messages can quote file names and whatever was typed at a prompt. */
+  sanitize_text(E.statusmsg);
   E.statusmsg_time = time(NULL);
 }
 
@@ -3057,9 +3128,12 @@ static char *editor_open_dialog(void) {
       while (*dshow != '\0' && ((unsigned char)*dshow & 0xC0) == 0x80)
         dshow++;
     }
+    char shown_dir[PATH_MAX];
+    snprintf(shown_dir, sizeof(shown_dir), "%s", dshow);
+    sanitize_text(shown_dir);
     snprintf(pos, sizeof(pos), "\x1b[2;2H");
     ab_append(&ab, pos, (int)strlen(pos));
-    ab_append(&ab, dshow, (int)strlen(dshow));
+    ab_append(&ab, shown_dir, (int)strlen(shown_dir));
     ab_append(&ab, "\x1b[K", 3);
 
     int k;
@@ -3067,6 +3141,7 @@ static char *editor_open_dialog(void) {
       struct browser_entry *e = &ents[top + k];
       char name[PATH_MAX];
       browser_fit(e->name, E.screencols - 2, name, sizeof(name));
+      sanitize_text(name);
       snprintf(pos, sizeof(pos), "\x1b[%d;2H%s", 4 + k,
                e == &ents[sel] ? "\x1b[7m" : "");
       ab_append(&ab, pos, (int)strlen(pos));
