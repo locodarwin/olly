@@ -1244,6 +1244,14 @@ def test_line_endings(tmpdir):
           edit_bytes(tmpdir, b"no newline", [SAVE]), b"no newline")
     check("an LF file stays LF", edit_bytes(tmpdir, b"a\nb\n", [SAVE]),
           b"a\nb\n")
+    for label, body in [("an extra CR before CRLF", b"abc\r\r\n"),
+                        ("several", b"abc\r\r\r\nnext\n"),
+                        ("a CR before LF on one line of many", b"a\nb\r\nc\n"),
+                        ("a CR at the end with no newline", b"end\r"),
+                        ("a line of only CRs", b"\r\r\n\r\n"),
+                        ("CRs within a line", b"a\rb\rc\n")]:
+        check("%s survives a save" % label,
+              edit_bytes(tmpdir, body, ["Z", "\x7f", SAVE]), body)
 
     work = tempfile.mkdtemp(dir=tmpdir)
     cwd = os.getcwd()

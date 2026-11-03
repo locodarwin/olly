@@ -3125,9 +3125,10 @@ static int editor_fill_rows(FILE *fp) {
      * byte-for-byte rather than normalised to a single style. */
     int line_crlf = (linelen >= 2 && line[linelen - 1] == '\n' &&
                      line[linelen - 2] == '\r');
-    while (linelen > 0 && (line[linelen - 1] == '\n' ||
-        line[linelen - 1] == '\r'))
-      linelen--;
+    /* Exactly one line ending comes off. Any other carriage return is the file's
+     * data, and removing it would change bytes the user never touched. */
+    if (linelen > 0 && line[linelen - 1] == '\n') linelen--;
+    if (line_crlf) linelen--;
     if (had_final_nl && !have_default) {
       default_crlf = line_crlf;  /* style for breaks added later by editing */
       have_default = 1;
