@@ -46,8 +46,7 @@ enum editorKey {
   END_KEY,
   PAGE_UP,
   PAGE_DOWN,
-  WINCH_KEY,  /* not a real keystroke -- a SIGWINCH woke the read loop */
-  FATAL_KEY   /* a fatal signal is completed in normal context */
+  WINCH_KEY   /* not a real keystroke -- a SIGWINCH woke the read loop */
 };
 
 typedef struct erow {
@@ -813,8 +812,14 @@ static int editor_read_key(void) {
   ssize_t nread;
   unsigned char c;
   last_key_shift = 0;
+  /* A fatal signal is finished here rather than handed back as a key. Every wait
+   * for input passes through this function, and a prompt or dialog that didn't
+   * recognize such a key would carry on: closing the terminal then left Olly
+   * spinning with the work unsaved. Rows are never mid-change while reading a
+   * key, so the buffer is safe to write out. */
+  if (fatal_signal) finish_fatal_signal();
   while ((nread = read(STDIN_FILENO, &c, 1)) != 1) {
-    if (fatal_signal) return FATAL_KEY;
+    if (fatal_signal) finish_fatal_signal();
     if (nread == -1 && errno != EAGAIN) die("read");
     /* VMIN=0/VTIME=1 already wakes this loop roughly every 100ms even with
      * no key pressed; piggyback on that wakeup to notice a resize instead of
@@ -3684,10 +3689,6 @@ static void editor_process_keypress(void) {
       force_full = 1;
       editor_set_status_message("Line numbers: %s", E.linenum ? "on" : "off");
       break;
-
-    case FATAL_KEY:
-      finish_fatal_signal();
-      return;
 
     case WINCH_KEY:
       /* Not a keystroke -- just loop back so the next editor_refresh_screen

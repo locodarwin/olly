@@ -1123,6 +1123,95 @@ def test_line_endings(tmpdir):
 
 # ------------------------------------------------------------ recovery ----
 
+def test_signal_while_waiting(tmpdir):
+    print("\nsignals: a prompt or dialog can't hold up a fatal signal")
+    rec_dir = os.path.realpath(tempfile.mkdtemp(dir=tmpdir))
+    os.chmod(rec_dir, 0o700)
+    path = os.path.join(tmpdir, "waiting.txt")
+
+    def hang_up(argv, keys):
+        """Close the terminal, as closing its window does. Returns the wait
+        status, or None if the program was still running 3 seconds later."""
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execve(argv[0], argv, dict(os.environ, TERM="xterm"))
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+
+        def drain():
+            while select.select([fd], [], [], 0.05)[0]:
+                try:
+                    if not os.read(fd, 1 << 20):
+                        return
+                except OSError:
+                    return
+        time.sleep(0.3)
+        drain()
+        for key in keys:
+            os.write(fd, key.encode())
+            time.sleep(0.06)
+            drain()
+        os.close(fd)
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            done, wstatus = os.waitpid(pid, os.WNOHANG)
+            if done:
+                return wstatus
+            time.sleep(0.05)
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+        return None
+
+    def recovered():
+        found = [f for f in os.listdir(rec_dir) if not f.endswith(".meta")]
+        body = None
+        if found:
+            with open(os.path.join(rec_dir, found[0])) as fh:
+                body = fh.read()
+        for name in os.listdir(rec_dir):
+            os.remove(os.path.join(rec_dir, name))
+        return body
+
+    def killed_by(wstatus, sig):
+        return (wstatus is not None and os.WIFSIGNALED(wstatus)
+                and os.WTERMSIG(wstatus) == sig)
+
+    saved_dir = os.environ["OLLY_RECOVERY_DIR"]
+    os.environ["OLLY_RECOVERY_DIR"] = rec_dir
+    try:
+        for label, argv_name, keys, want in [
+                ("the search prompt", True, ["dirty", "\x06"], "dirtyoriginal\n"),
+                ("the go-to-line prompt", True, ["dirty", GOTO], "dirtyoriginal\n"),
+                ("the replace prompt", True, ["dirty", REPLACE], "dirtyoriginal\n"),
+                ("a half-typed prompt", True, ["dirty", "\x06", "abc"],
+                 "dirtyoriginal\n"),
+                ("the Save As prompt", False, ["dirty", SAVE], "dirty\n"),
+                ("no prompt at all", True, ["dirty"], "dirtyoriginal\n")]:
+            argv = [OLLY, path] if argv_name else [OLLY]
+            with open(path, "w") as fh:
+                fh.write("original\n")
+            st = hang_up(argv, keys)
+            check("closing the terminal in %s ends Olly" % label,
+                  killed_by(st, signal.SIGHUP), True)
+            check("and keeps the work", recovered(), want)
+            st = run_until_signal(argv, signal.SIGTERM, keys=keys)[3]
+            check("SIGTERM in %s ends Olly" % label,
+                  killed_by(st, signal.SIGTERM), True)
+            check("and keeps the work", recovered(), want)
+
+        # These need a clean buffer or none, so there is nothing to recover.
+        with open(path, "w") as fh:
+            fh.write("original\n")
+        for label, keys in [("the open dialog", ["\x0f"]),
+                            ("the help screen", ["\x1f"])]:
+            check("closing the terminal in %s ends Olly" % label,
+                  killed_by(hang_up([OLLY, path], keys), signal.SIGHUP), True)
+            st = run_until_signal([OLLY, path], signal.SIGTERM, keys=keys)[3]
+            check("SIGTERM in %s ends Olly" % label,
+                  killed_by(st, signal.SIGTERM), True)
+    finally:
+        os.environ["OLLY_RECOVERY_DIR"] = saved_dir
+
+
 def test_recovery(tmpdir):
     print("\nrecovery: a signal with unsaved changes writes a recovery file")
     path = os.path.join(tmpdir, "doc.txt")
@@ -1945,6 +2034,7 @@ def main():
         test_line_endings(tmpdir)
         test_symlink_race(tmpdir)
         test_signals(tmpdir)
+        test_signal_while_waiting(tmpdir)
         test_recovery(tmpdir)
         test_recovery_prompt(tmpdir)
         test_recovery_location(tmpdir)
