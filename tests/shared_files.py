@@ -5,7 +5,8 @@ Run with:  make test          (or: python3 tests/shared_files.py ./olly)
 
 The UIDs come from a private user namespace on a private tmpfs, so no privileges
 are needed and nothing outside is touched. Where namespaces aren't available,
-the checks are skipped.
+the checks are skipped, unless OLLY_REQUIRE_NAMESPACES is set, as it is in CI, so
+that they can't quietly stop running there.
 """
 
 import os
@@ -141,10 +142,20 @@ def main():
         return scenarios(olly)
 
     wrap = ["unshare", "--map-auto", "--map-root-user", "--mount"]
-    probe = subprocess.run(wrap + ["mount", "-t", "tmpfs", "tmpfs", "/mnt"],
-                           capture_output=True)
-    if probe.returncode != 0 or not os.path.exists("/usr/bin/setpriv"):
-        print("shared files: skipped, no user namespace with several UIDs here")
+    try:
+        probe = subprocess.run(wrap + ["mount", "-t", "tmpfs", "tmpfs", "/mnt"],
+                               capture_output=True, text=True)
+        problem = probe.stderr.strip() if probe.returncode != 0 else None
+    except OSError as err:
+        problem = str(err)
+    if problem is None and not os.path.exists("/usr/bin/setpriv"):
+        problem = "no /usr/bin/setpriv"
+    if problem is not None:
+        print("shared files: no user namespace with several UIDs here: %s" % problem)
+        if os.environ.get("OLLY_REQUIRE_NAMESPACES"):
+            print("shared files: FAILED, OLLY_REQUIRE_NAMESPACES is set")
+            return 1
+        print("shared files: skipped")
         return 0
     return subprocess.run(wrap + [sys.executable, os.path.abspath(__file__), olly],
                           env=dict(os.environ, OLLY_IN_NAMESPACE="1")).returncode
