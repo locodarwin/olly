@@ -31,6 +31,7 @@ uninstall:
 test: olly test-limits
 	python3 tests/test_olly.py ./olly
 	python3 tests/fuzz_replace.py ./olly
+	python3 tests/shared_files.py ./olly
 
 test-limits:
 	$(CC) $(CFLAGS) tests/limits.c -o tests/limits

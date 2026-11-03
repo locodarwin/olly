@@ -285,7 +285,9 @@ its undo history, and touches nothing on disk.
 
 If the buffer has no file name yet, `Ctrl-S` first asks where to save. An
 empty answer cancels the save rather than being taken as a file name, so the
-buffer keeps its unnamed state and `Ctrl-S` will ask again next time.
+buffer keeps its unnamed state and `Ctrl-S` will ask again next time. If a file
+already exists under the name you give, Olly asks before overwriting it. A name
+only sticks once a save to it has succeeded.
 
 ### How a save is written
 
@@ -297,14 +299,24 @@ untouched rather than half-written. The temporary name is unpredictable and
 created exclusively, so it can never collide with a file of your own and
 cannot be redirected by anything else in the directory.
 
-Two consequences are worth knowing:
+Some files can't be replaced that way without losing something, so Olly rewrites
+them in place instead and says `written (in place, not atomic)`. Your work is
+saved and everything about the file stays as it was, but that particular write
+has no crash protection. This happens when:
 
-- Saving replaces the file, so any **hard links** to it are broken: the other
-  names keep the old contents.
-- Renaming requires a writable **directory**. If the file is writable but its
-  directory is not, Olly falls back to rewriting the file in place and says
-  `written (in place, not atomic)` — your work is saved, but that particular
-  write has no crash protection.
+- the file's **directory** isn't writable
+- the file belongs to **someone else**, or to a group you can't assign, since a
+  replacement would belong to you and your group
+- the file has **hard links**, which would otherwise keep the old contents
+- the file has **ACLs or extended attributes**, or an SELinux label its
+  replacement wouldn't get
+
+**Permissions are respected.** If you own a read-only file, Olly asks before
+replacing it, and answering `n` aborts the save. If you don't own it, or the file
+system is read-only, the save is refused. Olly won't replace a FIFO or device
+either, and a replaced file loses any set-user-ID or set-group-ID bit. When a save
+is refused or a temporary file can't be created, Olly offers to save under another
+name, so your work isn't stuck. `Esc` cancels.
 
 When the file name is a symbolic link, Olly follows it and replaces the file
 it points at, leaving the link itself alone.

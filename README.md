@@ -34,8 +34,13 @@ All this in a single C file with zero external dependencies.
 - **Atomic saves**: the file is written to a private temporary file and
   renamed into place, so an interrupted save never leaves it truncated. Line
   endings (`LF` or `CRLF`), a missing final newline, and the file's mode and
-  owner are all preserved. If the file changed on disk since it was opened,
-  Olly asks before overwriting it.
+  owner are all preserved. Files a rename would change, such as another user's
+  or one with hard links or ACLs, are rewritten in place instead, and Olly says
+  so. If the file changed on disk since it was opened, Olly asks before
+  overwriting it.
+- **Respects permissions**: Olly asks before replacing a read-only file you own
+  or overwriting an existing file with Save As. It won't replace another user's
+  read-only file, a FIFO or a device, and offers another name instead.
 - **UTF-8-aware editing**: the cursor, `Backspace` and `Delete` move over
   whole characters, text round-trips as raw bytes, and display width is
   honoured so wide (CJK) and combining characters stay aligned on screen.

@@ -19,6 +19,9 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 
 #define KILO_TAB_STOP 8
 #define KILO_QUIT_TIMES 3
@@ -2551,60 +2554,165 @@ static mode_t default_file_mode(void) {
   return 0666 & ~um;
 }
 
-static void editor_save(void) {
-  if (E.filename == NULL) {
-    char *name = editor_prompt("Save as: %s (ESC to cancel)", NULL);
-    if (name == NULL) {
-      editor_set_status_message("Save aborted");
-      return;
-    }
-    /* An empty answer must not become the file name: it can never be saved
-     * to, and because it is non-NULL it would suppress this prompt forever,
-     * stranding the buffer with no way to write it out. */
-    if (name[0] == '\0') {
-      free(name);
-      editor_set_status_message("Save aborted: no file name given");
-      return;
-    }
-    E.filename = name;
-    build_recovery_path();
-    have_disk_mtime = 0;
-  }
+/* How a save attempt ended. A refused one can still go to another name. */
+enum save_result { SAVE_OK, SAVE_FAILED, SAVE_ABORTED, SAVE_REFUSED };
 
+static int save_confirm(char *prompt) {
+  char *ans = editor_prompt(prompt, NULL);
+  int yes = ans != NULL && (ans[0] == 'y' || ans[0] == 'Y');
+  free(ans);
+  return yes;
+}
+
+/* The bookkeeping shared by every way a save can complete. */
+static void save_finish(int have_after, const struct stat *st_after) {
+  E.dirty = 0;
+  saved_snapshot_take();
+  have_disk_mtime = have_after;
+  if (have_after) on_disk_mtime = st_after->st_mtim;
+  clear_recovery_files();
+}
+
+/* Rewrite the file where it stands. The inode survives, so its owner, group,
+ * mode, hard links, ACLs and extended attributes all stay as they were, but a
+ * crash partway through leaves it incomplete, so the message says so. */
+static enum save_result save_in_place(const char *target, mode_t mode,
+    char *why, size_t whysz) {
+  size_t total = 0;
+  int direct = open(target, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC |
+                            O_NOFOLLOW, mode);
+  if (direct == -1) {
+    int open_errno = errno;
+    if (open_errno == EACCES || open_errno == EPERM || open_errno == EROFS) {
+      snprintf(why, whysz, "%s", strerror(open_errno));
+      return SAVE_REFUSED;
+    }
+    editor_set_status_message("Save failed: %s", strerror(open_errno));
+    return SAVE_FAILED;
+  }
+  int dok = (editor_write_rows(direct, &total) == 0);
+  if (dok && fsync(direct) == -1) dok = 0;
+  struct stat st_after;
+  int have_after = dok && (fstat(direct, &st_after) == 0);
+  if (close(direct) == -1) dok = 0;
+  if (!dok) {
+    editor_set_status_message("Save failed: %s", strerror(errno));
+    return SAVE_FAILED;
+  }
+  editor_set_status_message("%zu bytes written (in place, not atomic)", total);
+  save_finish(have_after, &st_after);
+  return SAVE_OK;
+}
+
+/* Whether the temp file carries everything extended attributes hold on the
+ * target. ACLs and user attributes are lost by a rename, so any present rules
+ * it out. Every file on an SELinux system has a label, which only matters if the
+ * temp file got a different one from its directory. */
+static int xattrs_carry_over(const char *target, int fd) {
+#ifdef __linux__
+  ssize_t n = listxattr(target, NULL, 0);
+  if (n == 0) return 1;
+  if (n < 0) return errno == ENOTSUP || errno == ENOSYS;
+  char *names = malloc((size_t)n);
+  if (names == NULL) return 0;
+  n = listxattr(target, names, (size_t)n);
+  int ok = (n >= 0);
+  ssize_t i;
+  for (i = 0; ok && i < n; i += (ssize_t)strlen(names + i) + 1) {
+    char a[256], b[256];
+    ssize_t la, lb;
+    if (strcmp(names + i, "security.selinux") != 0) ok = 0;
+    else {
+      la = getxattr(target, names + i, a, sizeof(a));
+      lb = fgetxattr(fd, names + i, b, sizeof(b));
+      ok = la >= 0 && la == lb && memcmp(a, b, (size_t)la) == 0;
+    }
+  }
+  free(names);
+  return ok;
+#else
+  (void)target;
+  (void)fd;
+  return 1;
+#endif
+}
+
+/* Can the temp file stand in for the target with nothing lost? If it couldn't
+ * take the target's owner and group, renaming it over would hand the file to
+ * whoever is saving and open it to their group. A second hard link would be left
+ * holding the old contents. */
+static int temp_can_replace(int fd, const char *target, const struct stat *st) {
+  struct stat ts;
+  if (fstat(fd, &ts) == -1) return 0;
+  return ts.st_uid == st->st_uid && ts.st_gid == st->st_gid &&
+      st->st_nlink == 1 && xattrs_carry_over(target, fd);
+}
+
+/* Write the buffer to name. is_new means the name was just given rather than
+ * being the file this buffer came from, so an existing file there is someone
+ * else's work. On SAVE_REFUSED, why says what to tell the user. */
+static enum save_result save_to(const char *name, int is_new,
+    char *why, size_t whysz) {
   /* If the name is a symlink, write past it to the real target so atomic
    * rename replaces the file contents rather than the link itself. */
-  const char *target = E.filename;
+  const char *target = name;
   char *resolved = NULL;
   struct stat st;
-  if (lstat(E.filename, &st) == 0 && S_ISLNK(st.st_mode)) {
-    resolved = realpath(E.filename, NULL);
+  if (lstat(name, &st) == 0 && S_ISLNK(st.st_mode)) {
+    resolved = realpath(name, NULL);
     if (resolved == NULL) {
       editor_set_status_message("Save failed: %s", strerror(errno));
-      return;
+      return SAVE_FAILED;
     }
     target = resolved;
   }
 
   int target_exists = (stat(target, &st) == 0);
 
+  /* A rename would swap a FIFO or device for a regular file. */
+  if (target_exists && !S_ISREG(st.st_mode)) {
+    snprintf(why, whysz, "Not a regular file");
+    free(resolved);
+    return SAVE_REFUSED;
+  }
+
+  if (is_new && target_exists &&
+      !save_confirm("File exists. Overwrite it? (y/N): %s")) {
+    editor_set_status_message("Save aborted: file exists");
+    free(resolved);
+    return SAVE_ABORTED;
+  }
+
   /* Someone else may have written the file since it was opened (or last
    * saved). Ask before overwriting their change -- only meaningful when
    * there's a prior on-disk version to compare against and to lose. */
-  if (have_disk_mtime && target_exists && !mtime_eq(st.st_mtim, on_disk_mtime)) {
-    char *ans = editor_prompt(
-        "File changed on disk since opened. Save anyway? (y/N): %s", NULL);
-    int proceed = ans != NULL && (ans[0] == 'y' || ans[0] == 'Y');
-    free(ans);
-    if (!proceed) {
-      editor_set_status_message("Save aborted: file changed on disk");
+  if (!is_new && have_disk_mtime && target_exists &&
+      !mtime_eq(st.st_mtim, on_disk_mtime) &&
+      !save_confirm("File changed on disk since opened. Save anyway? (y/N): %s")) {
+    editor_set_status_message("Save aborted: file changed on disk");
+    free(resolved);
+    return SAVE_ABORTED;
+  }
+
+  /* A rename only needs a writable directory, so it would replace a file its
+   * permissions say we may not write. The owner can change those anyway, so is
+   * asked. Anyone else is refused. */
+  if (target_exists && access(target, W_OK) == -1 &&
+      (errno == EACCES || errno == EPERM || errno == EROFS)) {
+    int access_errno = errno;
+    if (access_errno == EROFS || st.st_uid != geteuid()) {
+      snprintf(why, whysz, "%s", strerror(access_errno));
       free(resolved);
-      return;
+      return SAVE_REFUSED;
+    }
+    if (!save_confirm("File is read-only. Replace it anyway? (y/N): %s")) {
+      editor_set_status_message("Save aborted: file is read-only");
+      free(resolved);
+      return SAVE_ABORTED;
     }
   }
 
   mode_t mode = target_exists ? (st.st_mode & 07777) : default_file_mode();
-  uid_t owner_uid = target_exists ? st.st_uid : (uid_t)-1;
-  gid_t owner_gid = target_exists ? st.st_gid : (gid_t)-1;
 
   /* Write to a unique temp file next to the target, then rename over it, so
    * an interrupted save never leaves the real file truncated or empty.
@@ -2617,64 +2725,53 @@ static void editor_save(void) {
   if (tmp == NULL) {
     editor_set_status_message("Save failed: out of memory");
     free(resolved);
-    return;
+    return SAVE_FAILED;
   }
   memcpy(tmp, target, tlen);
   memcpy(tmp + tlen, ".XXXXXX", sizeof(".XXXXXX"));
 
   size_t total = 0;
   int fd = mkstemp(tmp);
+  enum save_result result;
 
   if (fd == -1) {
     int temp_errno = errno;
+    free(tmp);
     /* Only use the historical in-place fallback when the directory itself
      * prevents a sibling temp file. Resource exhaustion, I/O errors, and
      * unknown failures must preserve the target rather than truncating it. */
     if (temp_errno != EACCES && temp_errno != EROFS) {
-      editor_set_status_message("Save failed: %s", strerror(temp_errno));
-      free(tmp);
-      free(resolved);
-      return;
+      snprintf(why, whysz, "%s", strerror(temp_errno));
+      result = SAVE_REFUSED;
+    } else {
+      /* No room to create a sibling temp file -- typically a writable file in
+       * a read-only directory. */
+      result = save_in_place(target, mode, why, whysz);
     }
-    /* No room to create a sibling temp file -- typically a writable file in
-     * a read-only directory. Fall back to rewriting the file in place, which
-     * still saves the user's work, but say so: this write is not atomic. */
-    int direct = open(target, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC |
-                              O_NOFOLLOW, mode);
-    if (direct == -1) {
-      editor_set_status_message("Save failed: %s", strerror(errno));
-      free(tmp);
-      free(resolved);
-      return;
-    }
-    int dok = (editor_write_rows(direct, &total) == 0);
-    if (dok && fsync(direct) == -1) dok = 0;
-    struct stat st_after;
-    int have_after = dok && (fstat(direct, &st_after) == 0);
-    if (close(direct) == -1) dok = 0;
-    free(tmp);
     free(resolved);
-    if (!dok) {
-      editor_set_status_message("Save failed: %s", strerror(errno));
-      return;
+    return result;
+  }
+
+  /* The owner comes first: if it can't be matched, the temp file goes before
+   * it ever holds any content. */
+  if (target_exists) {
+    (void)fchown(fd, st.st_uid, st.st_gid);
+    if (!temp_can_replace(fd, target, &st)) {
+      close(fd);
+      unlink(tmp);
+      free(tmp);
+      result = save_in_place(target, mode, why, whysz);
+      free(resolved);
+      return result;
     }
-    editor_set_status_message("%zu bytes written (in place, not atomic)",
-        total);
-    E.dirty = 0;
-    saved_snapshot_take();
-    have_disk_mtime = have_after;
-    if (have_after) on_disk_mtime = st_after.st_mtim;
-    clear_recovery_files();
-    return;
   }
 
   int ok = 1;
   /* Not fatal if it fails: the file is saved either way, only its mode is off.
-   * mkstemp creates at 0600, so the content is never briefly world-readable. */
-  (void)fchmod(fd, mode);
-  /* Keep the file's owner across the replace when we have the privilege to;
-   * an unprivileged process simply cannot, and the save still succeeds. */
-  if (target_exists) (void)fchown(fd, owner_uid, owner_gid);
+   * mkstemp creates at 0600, so the content is never briefly world-readable.
+   * Set-user-ID and set-group-ID are dropped, as the kernel drops them when an
+   * ordinary user writes to such a file. */
+  (void)fchmod(fd, mode & (mode_t)~(mode_t)(S_ISUID | S_ISGID));
 
   if (editor_write_rows(fd, &total) == -1) {
     ok = 0;
@@ -2706,14 +2803,61 @@ static void editor_save(void) {
   free(tmp);
   free(resolved);
 
-  if (!ok) return;
+  if (!ok) return SAVE_FAILED;
 
   editor_set_status_message("%zu bytes written", total);
-  E.dirty = 0;
-  saved_snapshot_take();
-  have_disk_mtime = have_after;
-  if (have_after) on_disk_mtime = st_after.st_mtim;
-  clear_recovery_files();
+  save_finish(have_after, &st_after);
+  return SAVE_OK;
+}
+
+/* A name typed here only becomes the buffer's name once a save to it succeeds.
+ * Taking it sooner stranded the buffer on a bad name, since a named buffer is
+ * never asked again and there is no other way to rename it. When a save is
+ * refused, offering another name is what stops that being a dead end too. */
+static void editor_save(void) {
+  char *name = NULL;
+  if (E.filename == NULL) {
+    name = editor_prompt("Save as: %s (ESC to cancel)", NULL);
+    if (name == NULL) {
+      editor_set_status_message("Save aborted");
+      return;
+    }
+  }
+
+  for (;;) {
+    /* An empty answer must not become the file name: it can never be saved
+     * to. */
+    if (name != NULL && name[0] == '\0') {
+      free(name);
+      editor_set_status_message("Save aborted: no file name given");
+      return;
+    }
+
+    char why[64];
+    enum save_result r =
+        save_to(name != NULL ? name : E.filename, name != NULL, why, sizeof(why));
+    if (r == SAVE_OK && name != NULL) {
+      free(E.filename);
+      E.filename = name;
+      build_recovery_path();
+      clear_recovery_files();
+      return;
+    }
+    if (r != SAVE_REFUSED) {
+      free(name);
+      return;
+    }
+
+    char prompt[128];
+    snprintf(prompt, sizeof(prompt),
+        "Save failed: %s. Save as: %%s (ESC to cancel)", why);
+    free(name);
+    name = editor_prompt(prompt, NULL);
+    if (name == NULL) {
+      editor_set_status_message("Save aborted: %s", why);
+      return;
+    }
+  }
 }
 
 /* Read every line of fp into the (already empty) buffer and set the end-of-

@@ -15,6 +15,7 @@ import re
 import select
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -1506,6 +1507,132 @@ def test_huge_lines(tmpdir):
     os.unlink(path)
 
 
+# ---------------------------------------------- what a save must not lose ----
+
+def test_save_respects_file(tmpdir):
+    print("\nsave: permissions and metadata are respected")
+    d = tempfile.mkdtemp(dir=tmpdir)
+    wait = 0.2
+
+    def make(name, body="data\n", mode=None):
+        path = os.path.join(d, name)
+        with open(path, "w") as fh:
+            fh.write(body)
+        if mode is not None:
+            os.chmod(path, mode)
+        return path
+
+    def read(path):
+        with open(path) as fh:
+            return fh.read()
+
+    # Ordinary files still get the atomic rename.
+    p = make("plain.txt")
+    ino = os.stat(p).st_ino
+    out = run([OLLY, p], ["X", SAVE, wait])
+    check("an ordinary file is replaced atomically", os.stat(p).st_ino != ino, True)
+    check("and no in-place warning appears", b"in place" in out, False)
+
+    if os.geteuid() != 0:
+        p = make("ro.txt", mode=0o444)
+        out = run([OLLY, p], ["X", SAVE, wait, "n\r", wait])
+        check("answering n leaves a read-only file alone", read(p), "data\n")
+        check("the refusal says why", b"file is read-only" in out, True)
+        run([OLLY, p], ["X", SAVE, wait, "\x1b", wait])
+        check("Esc leaves a read-only file alone", read(p), "data\n")
+        run([OLLY, p], ["X", SAVE, wait, "y\r", wait])
+        check("answering y replaces a read-only file", read(p), "Xdata\n")
+        check("which stays read-only", os.stat(p).st_mode & 0o7777, 0o444)
+
+        ro_dir = os.path.join(d, "rodir")
+        os.makedirs(ro_dir, mode=0o555)
+        good = os.path.join(d, "from-rodir.txt")
+        missing = os.path.join(ro_dir, "new.txt")
+        try:
+            run([OLLY, missing], ["X", SAVE, wait, good, "\r", wait])
+        finally:
+            os.chmod(ro_dir, 0o755)
+        check("a directory we can't write offers another name", read(good), "X\n")
+
+    # Everything a rename would lose keeps the inode instead.
+    a = make("linked.txt")
+    b = os.path.join(d, "other-name.txt")
+    os.link(a, b)
+    ino = os.stat(a).st_ino
+    out = run([OLLY, a], ["X", SAVE, wait])
+    check("a hard link sees the save", read(b), "Xdata\n")
+    check("and both names stay one file", os.stat(a).st_ino, ino)
+    check("the in-place write is reported", b"in place" in out, True)
+
+    p = make("acl.txt", mode=0o600)
+    if shutil.which("setfacl") and subprocess.run(
+            ["setfacl", "-m", "u:65534:rw", p], capture_output=True).returncode == 0:
+        run([OLLY, p], ["X", SAVE, wait])
+        acl = subprocess.run(["getfacl", "-c", "-n", p], capture_output=True,
+                             text=True).stdout
+        check("an ACL survives a save", "user:65534:rw-" in acl, True)
+        check("the owning group gains nothing", "group::---" in acl, True)
+    else:
+        print("  skip  ACLs are not available here")
+
+    p = make("xattr.txt")
+    try:
+        os.setxattr(p, "user.olly.test", b"1")
+    except OSError:
+        print("  skip  extended attributes are not available here")
+    else:
+        run([OLLY, p], ["X", SAVE, wait])
+        check("an extended attribute survives a save",
+              os.getxattr(p, "user.olly.test"), b"1")
+
+    p = make("suid.txt", mode=0o4755)
+    run([OLLY, p], ["X", SAVE, wait])
+    check("a replaced file loses its set-user-ID bit",
+          os.stat(p).st_mode & 0o7777, 0o755)
+
+    # Things that are not ordinary files are never swapped for one.
+    fifo = os.path.join(d, "pipe")
+    os.mkfifo(fifo)
+    good = os.path.join(d, "instead.txt")
+    out = run([OLLY], ["data", SAVE, fifo, "\r", wait, "\x1b", wait])
+    check("a FIFO survives Save As", stat.S_ISFIFO(os.stat(fifo).st_mode), True)
+    check("the refusal says why", b"Not a regular file" in out, True)
+    run([OLLY], ["data", SAVE, fifo, "\r", wait, good, "\r", wait,
+                 "x", SAVE, wait])
+    check("a refused save can go to another name, which sticks",
+          read(good), "datax\n")
+    link = os.path.join(d, "pipe-link")
+    os.symlink(fifo, link)
+    out = run([OLLY], ["data", SAVE, link, "\r", wait, "\x1b", wait])
+    check("a FIFO behind a symlink survives too",
+          stat.S_ISFIFO(os.stat(fifo).st_mode), True)
+
+    # Save As: an existing file is somebody's work, and a bad name doesn't stick.
+    p = make("existing.txt", "precious\n")
+    good = os.path.join(d, "after-decline.txt")
+    out = run([OLLY], ["new", SAVE, p, "\r", wait, "n\r", wait,
+                       SAVE, wait, good, "\r", wait])
+    check("declining keeps the existing file", read(p), "precious\n")
+    check("and the next save asks for a name again", read(good), "new\n")
+    run([OLLY], ["new", SAVE, p, "\r", wait, "y\r", wait])
+    check("confirming overwrites it", read(p), "new\n")
+
+    good = os.path.join(d, "after-bad-name.txt")
+    run([OLLY], ["work", SAVE, os.path.join(d, "no", "such", "dir"), "\r", wait,
+                 good, "\r", wait])
+    check("a bad Save As name offers another", read(good), "work\n")
+    good = os.path.join(d, "after-missing-dir.txt")
+    missing = os.path.join(d, "no", "such", "file.txt")
+    run([OLLY, missing], ["X", SAVE, wait, good, "\r", wait])
+    check("so does a named file in a missing directory", read(good), "X\n")
+
+    # Text pasted with control bytes in it can't quietly overwrite a file.
+    p = make("victim.txt", "original\n")
+    run([OLLY], ["payload" + SAVE + p + "\r", wait])
+    check("a pasted Save As doesn't overwrite without an answer",
+          read(p), "original\n")
+
+
 def main():
     global OLLY
     OLLY = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./olly")
@@ -1534,6 +1661,7 @@ def main():
         test_goto_line(tmpdir)
         test_replace(tmpdir)
         test_save(tmpdir)
+        test_save_respects_file(tmpdir)
         test_external_change(tmpdir)
         test_line_endings(tmpdir)
         test_symlink_race(tmpdir)
