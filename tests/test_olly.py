@@ -49,6 +49,7 @@ COPY, CUT, PASTE = "\x03", "\x18", "\x16"
 
 
 def recovery_path(path):
+    path = os.path.realpath(path)
     h = 1469598103934665603
     for byte in os.fsencode(path):
         h ^= byte
@@ -1069,7 +1070,8 @@ def test_recovery(tmpdir):
             check("recovery file holds the unsaved buffer",
                   fh.read(), "HELLOoriginal\n")
         with open(rec + ".meta") as fh:
-            check("recovery metadata names the target", fh.read(), path + "\n")
+            check("recovery metadata names the target", fh.read(),
+                  os.path.realpath(path) + "\n")
         os.remove(rec)
         os.remove(rec + ".meta")
 
@@ -1264,6 +1266,106 @@ def test_recovery_location(tmpdir):
               b"Crash recovery off" in out, False)
         check("and the usual help line shows", b"HELP:" in out, True)
     with_env(home, "", normal)
+
+
+def test_recovery_identity(tmpdir):
+    print("\nrecovery: data belongs to one file, however it was named")
+    base = os.path.realpath(tempfile.mkdtemp(dir=tmpdir))
+    rec_dir = os.path.join(base, "rec")
+    os.makedirs(rec_dir, mode=0o700)
+    a_dir, b_dir = os.path.join(base, "a"), os.path.join(base, "b")
+    os.makedirs(a_dir)
+    os.makedirs(b_dir)
+    a, b = os.path.join(a_dir, "notes.txt"), os.path.join(b_dir, "notes.txt")
+
+    def setup():
+        for name in os.listdir(rec_dir):
+            os.remove(os.path.join(rec_dir, name))
+        for path, body in ((a, "secret\n"), (b, "public\n")):
+            with open(path, "w") as fh:
+                fh.write(body)
+
+    def recovery_files():
+        return sorted(f for f in os.listdir(rec_dir) if not f.endswith(".meta"))
+
+    def offered(where, name):
+        os.chdir(where)
+        return b"R = restore" in run([OLLY, name], [])
+
+    def crash(where, name, keys):
+        os.chdir(where)
+        run_until_signal([OLLY, name], signal.SIGTERM, keys=keys)
+
+    def read(path):
+        with open(path) as fh:
+            return fh.read()
+
+    cwd = os.getcwd()
+    saved_dir = os.environ["OLLY_RECOVERY_DIR"]
+    os.environ["OLLY_RECOVERY_DIR"] = rec_dir
+    try:
+        # The same name in two directories is two files.
+        setup()
+        crash(a_dir, "notes.txt", ["TYPED-"])
+        check("a crash leaves one recovery file", len(recovery_files()), 1)
+        with open(os.path.join(rec_dir, recovery_files()[0] + ".meta")) as fh:
+            check("its metadata holds the absolute path", fh.read(), a + "\n")
+        check("the same name elsewhere is not offered it",
+              offered(b_dir, "notes.txt"), False)
+
+        os.chdir(b_dir)
+        run([OLLY, "notes.txt"], ["X", SAVE, 0.2, "\x11"])
+        check("saving that other file keeps the recovery data",
+              len(recovery_files()), 1)
+        check("and it gets none of the text", read(b), "Xpublic\n")
+        run_until_signal([OLLY, "notes.txt"], signal.SIGTERM, keys=["B-"])
+        check("a crash there gets its own recovery file",
+              len(recovery_files()), 2)
+
+        os.chdir(a_dir)
+        run([OLLY, "notes.txt"], ["r", 0.1, SAVE, 0.2])
+        check("the right file still restores", read(a), "TYPED-secret\n")
+        os.chdir(b_dir)
+        run([OLLY, "notes.txt"], ["r", 0.1, SAVE, 0.2])
+        check("and so does the other", read(b), "B-Xpublic\n")
+        check("each save clears its own", recovery_files(), [])
+
+        # One file is one file, however it is spelled.
+        setup()
+        crash(a_dir, "notes.txt", ["TYPED-"])
+        link = os.path.join(base, "link.txt")
+        os.symlink(a, link)
+        for label, where, name in (
+                ("an absolute path", b_dir, a),
+                ("a relative path from elsewhere", base, os.path.join("a", "notes.txt")),
+                ("a path through ..", b_dir, os.path.join("..", "a", "notes.txt")),
+                ("a symlink", base, "link.txt")):
+            check("the recovery data is offered through %s" % label,
+                  offered(where, name), True)
+
+        # Files that don't exist yet.
+        setup()
+        crash(a_dir, "brand-new.txt", ["N"])
+        check("a new file's data is found by its absolute path",
+              offered(b_dir, os.path.join(a_dir, "brand-new.txt")), True)
+        check("but not by the same name elsewhere",
+              offered(b_dir, "brand-new.txt"), False)
+
+        setup()
+        missing = os.path.join("no", "such", "x.txt")
+        crash(a_dir, missing, ["N"])
+        check("a missing directory is still found from the same place",
+              offered(a_dir, missing), True)
+        check("but not from another", offered(b_dir, missing), False)
+
+        setup()
+        crash(a_dir, "/no-such-olly-test-file", ["N"])
+        with open(os.path.join(rec_dir, recovery_files()[0] + ".meta")) as fh:
+            check("a new file at the root gets a clean path", fh.read(),
+                  "/no-such-olly-test-file\n")
+    finally:
+        os.environ["OLLY_RECOVERY_DIR"] = saved_dir
+        os.chdir(cwd)
 
 
 # ------------------------------------------------------------ command ----
@@ -1776,6 +1878,7 @@ def main():
         test_recovery(tmpdir)
         test_recovery_prompt(tmpdir)
         test_recovery_location(tmpdir)
+        test_recovery_identity(tmpdir)
         test_cli_args(tmpdir)
         test_open_dialog(tmpdir)
         test_directory_refused(tmpdir)

@@ -547,6 +547,44 @@ static int ensure_private_dir(const char *dir) {
   return st.st_uid == getuid() && (st.st_mode & 0077) == 0 ? 0 : -1;
 }
 
+/* The file this buffer's recovery data belongs to, as a resolved absolute path.
+ * Going by the name as typed made notes.txt in one directory and notes.txt in
+ * another the same file: one's unsaved text was offered to the other, and saving
+ * the other deleted it. Resolved once in normal context, so the fatal paths that
+ * write it need no allocation. */
+static char recovery_target[PATH_MAX * 2 + 2];  /* a directory, '/' and a name */
+
+static void recovery_resolve_target(const char *name) {
+  char resolved[PATH_MAX], dir[PATH_MAX];
+  if (realpath(name, resolved) != NULL) {
+    snprintf(recovery_target, sizeof(recovery_target), "%s", resolved);
+    return;
+  }
+
+  /* A file that doesn't exist yet still has a directory that can be resolved. */
+  const char *base = name;
+  snprintf(dir, sizeof(dir), "%s", name);
+  char *slash = strrchr(dir, '/');
+  if (slash == NULL) {
+    snprintf(dir, sizeof(dir), ".");
+  } else {
+    base = name + (slash - dir) + 1;
+    if (slash == dir) slash[1] = '\0';
+    else *slash = '\0';
+  }
+  if (realpath(dir, resolved) != NULL) {
+    snprintf(recovery_target, sizeof(recovery_target), "%s%s%s", resolved,
+        strcmp(resolved, "/") == 0 ? "" : "/", base);
+    return;
+  }
+
+  /* Nor does its directory. The name is the best there is, anchored here. */
+  if (name[0] != '/' && getcwd(dir, sizeof(dir)) != NULL)
+    snprintf(recovery_target, sizeof(recovery_target), "%s/%s", dir, name);
+  else
+    snprintf(recovery_target, sizeof(recovery_target), "%s", name);
+}
+
 static uint64_t recovery_hash(const char *s) {
   uint64_t h = UINT64_C(1469598103934665603);
   while (*s != '\0') {
@@ -573,6 +611,8 @@ static void build_recovery_path(void) {
   recovery_path[0] = '\0';
   recovery_meta_path[0] = '\0';
   recovery_unusable_dir[0] = '\0';
+  recovery_target[0] = '\0';
+  if (E.filename != NULL) recovery_resolve_target(E.filename);
   const char *test_dir = getenv("OLLY_RECOVERY_DIR");
   if (test_dir != NULL && *test_dir != '\0') {
     /* Test isolation hook: callers provide a private temporary directory,
@@ -582,9 +622,9 @@ static void build_recovery_path(void) {
       snprintf(recovery_unusable_dir, sizeof(recovery_unusable_dir), "%s", test_dir);
       return;
     }
-    const char *name = E.filename ? strrchr(E.filename, '/') : NULL;
+    const char *name = E.filename ? strrchr(recovery_target, '/') : NULL;
     name = name ? name + 1 : "anonymous";
-    uint64_t hash = recovery_hash(E.filename ? E.filename : "anonymous");
+    uint64_t hash = recovery_hash(E.filename ? recovery_target : "anonymous");
     snprintf(recovery_path, sizeof(recovery_path),
         "%s/%s-%016" PRIx64 ".olly-recover", test_dir, name, hash);
     recovery_set_meta_path();
@@ -617,7 +657,7 @@ static void build_recovery_path(void) {
     return;
   }
 
-  uint64_t hash = recovery_hash(E.filename ? E.filename : "anonymous");
+  uint64_t hash = recovery_hash(E.filename ? recovery_target : "anonymous");
   if (E.filename != NULL)
     snprintf(recovery_path, sizeof(recovery_path), "%s/olly-%016" PRIx64 ".recover",
         dir, hash);
@@ -654,7 +694,7 @@ static void write_recovery_file(void) {
     int meta = open(recovery_meta_path,
         O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (meta != -1) {
-      if (write_all(meta, E.filename, strlen(E.filename)) == -1 ||
+      if (write_all(meta, recovery_target, strlen(recovery_target)) == -1 ||
           write_all(meta, "\n", 1) == -1) {
         unlink(recovery_meta_path);
       }
@@ -2957,14 +2997,14 @@ static int recovery_target_matches(void) {
   if (E.filename == NULL || recovery_meta_path[0] == '\0') return 1;
   FILE *meta = fopen(recovery_meta_path, "r");
   if (meta == NULL) return errno == ENOENT;
-  char target[PATH_MAX];
+  char target[sizeof(recovery_target)];
   if (fgets(target, sizeof(target), meta) == NULL) {
     fclose(meta);
     return 0;
   }
   fclose(meta);
   target[strcspn(target, "\n")] = '\0';
-  return strcmp(target, E.filename) == 0;
+  return strcmp(target, recovery_target) == 0;
 }
 
 /* Startup recovery UX: when the file being opened has a recovery file left by
