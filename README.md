@@ -44,6 +44,8 @@ All this in a single C file with zero external dependencies.
 - **UTF-8-aware editing**: the cursor, `Backspace` and `Delete` move over
   whole characters, text round-trips as raw bytes, and display width is
   honoured so wide (CJK) and combining characters stay aligned on screen.
+- **Safe paste**: text pasted from your terminal is inserted as data, so control
+  characters in it can't run commands or answer prompts (bracketed paste mode).
 - **Safe display**: control characters and malformed UTF-8, in a file or a file
   name, show as a `?` instead of reaching your terminal, so opening a file can't
   send it commands.

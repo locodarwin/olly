@@ -193,8 +193,7 @@ def test_keys(tmpdir):
                        ("ctrl-shift-up", "\x1b[1;6A"),
                        ("F5", "\x1b[15~"),
                        ("F12", "\x1b[24~"),
-                       ("bracketed paste on", "\x1b[200~"),
-                       ("bracketed paste off", "\x1b[201~"),
+                       ("a stray paste end marker", "\x1b[201~"),
                        ("SGR mouse", "\x1b[<0;1;1M"),
                        ("private CSI", "\x1b[?1049h"),
                        ("bare ESC", "\x1b")]:
@@ -932,10 +931,6 @@ def test_osc52_clipboard(tmpdir):
           edit(tmpdir, "abcd\n", [SH_RIGHT, SH_RIGHT, COPY, END, PASTE, SAVE]),
           "abcdab\n")
 
-    # Bracketed paste is disabled at startup, so terminal-pasted text arrives as
-    # plain keystrokes rather than ESC[200~...~ wrappers Olly can't parse.
-    check("bracketed paste disabled at startup",
-          "\x1b[?2004l" in raw("x\n", []), True)
 
 
 # ------------------------------------------------------------- gutter ----
@@ -945,6 +940,147 @@ LINENUM = "\x15"  # Ctrl-U toggles the line-number gutter
 # The gutter prefix as bytes: SGR-dimmed number, a space, the U+2502 bar and
 # a reset. Output is decoded latin-1, so the bar is its three raw UTF-8 bytes.
 GRAY, SEP, RST = "\x1b[90m", "\xe2\x94\x82", "\x1b[m"
+
+def bracketed(text):
+    return "\x1b[200~" + text + "\x1b[201~"
+
+
+def test_paste(tmpdir):
+    print("\npaste: pasted text is data, never commands")
+    wait = 0.2
+
+    def path_of(name, body=None):
+        path = os.path.join(tmpdir, name)
+        if body is not None:
+            with open(path, "w") as fh:
+                fh.write(body)
+        return path
+
+    def read(path):
+        with open(path) as fh:
+            return fh.read()
+
+    # The mode is switched on, and always switched back off.
+    path = path_of("paste-mode.txt", "x\n")
+    check("bracketed paste is turned on", b"\x1b[?2004h" in run([OLLY, path], []), True)
+    check("and off again on quit",
+          b"\x1b[?2004l" in run([OLLY, path], ["\x11"]), True)
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.execve(OLLY, [OLLY, path], dict(os.environ, TERM="xterm"))
+    time.sleep(0.3)
+    os.kill(pid, signal.SIGTERM)
+    out = b""
+    while select.select([fd], [], [], 1.0)[0]:
+        try:
+            chunk = os.read(fd, 1 << 16)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out += chunk
+    os.waitpid(pid, 0)
+    os.close(fd)
+    check("and off again on a fatal signal", b"\x1b[?2004l" in out, True)
+
+    # What a paste puts in the buffer.
+    check("text goes in at the cursor",
+          edit(tmpdir, "ab\n", [RIGHT, bracketed("XY"), SAVE]), "aXYb\n")
+    check("line breaks split lines",
+          edit(tmpdir, "ab\n", [RIGHT, bracketed("1\n2\n3"), SAVE]), "a1\n2\n3b\n")
+    check("CRLF is one line break",
+          edit(tmpdir, "", [bracketed("1\r\n2"), SAVE]), "1\n2\n")
+    check("CR alone is a line break",
+          edit(tmpdir, "", [bracketed("1\r2"), SAVE]), "1\n2\n")
+    check("tabs stay", edit(tmpdir, "", [bracketed("a\tb"), SAVE]), "a\tb\n")
+    check("UTF-8 stays", edit(tmpdir, "", [bracketed("café あ"), SAVE]), "café あ\n")
+    check("keys after it are keys again",
+          edit(tmpdir, "", [bracketed("a") + "b", SAVE]), "ab\n")
+    check("at the phantom row",
+          edit(tmpdir, "ab\n", [DOWN, bracketed("c"), SAVE]), "ab\nc\n")
+    check("it replaces a selection",
+          edit(tmpdir, "abcd\n", [SH_RIGHT, SH_RIGHT, bracketed("Z"), SAVE]), "Zcd\n")
+    check("it undoes as one step",
+          edit(tmpdir, "ab\n", [bracketed("1\n2\n3"), UNDO, SAVE]), "ab\n")
+    check("and redoes as one step",
+          edit(tmpdir, "ab\n", [bracketed("1\n2\n3"), UNDO, REDO, SAVE]), "1\n2\n3ab\n")
+    check("an empty paste does nothing",
+          edit(tmpdir, "ab\n", [bracketed(""), SAVE]), "ab\n")
+    long_line = "x" * 200000
+    check("a very long line goes in quickly",
+          edit(tmpdir, "", [bracketed(long_line), 0.5, SAVE]), long_line + "\n")
+
+    # The end marker can arrive in pieces, or be merely imitated.
+    check("an end marker split across reads still ends it",
+          edit(tmpdir, "", ["\x1b[200~ab", 0.2, "cd\x1b[2", 0.2, "01~", "e", SAVE]),
+          "abcde\n")
+    check("something only like an end marker is data, without its ESC",
+          edit(tmpdir, "", [bracketed("a\x1b[20xb"), SAVE]), "a[20xb\n")
+    check("a paste whose end never comes gives the keyboard back",
+          edit(tmpdir, "", ["\x1b[200~ab", 2.5, "c", SAVE]), "abc\n")
+
+    # Control bytes can't act.
+    path = path_of("paste-keys.txt", "original\n")
+    out = run([OLLY, path], [bracketed("a\x13b\x11c\x1ad"), wait])
+    check("Ctrl-S in a paste doesn't save", read(path), "original\n")
+    check("and the drop is reported", b"dropped 3 control characters" in out, True)
+    check("the rest of the text goes in",
+          edit(tmpdir, "", [bracketed("a\x13b\x11c\x1ad"), SAVE]), "abcd\n")
+    victim = path_of("victim.txt", "original\n")
+    run([OLLY], [bracketed("payload" + SAVE + victim + "\r"), wait])
+    check("a paste can't run Save As", read(victim), "original\n")
+
+    # A paste only ever fills a prompt: it can't press Enter.
+    path = path_of("paste-prompt.txt", "one two\n")
+    out = run([OLLY, path], ["\x06", bracketed("two\r"), wait])
+    check("a pasted Enter doesn't run a search",
+          any(m.startswith("Found") for m in status_lines(out)), False)
+    out = run([OLLY, path], ["\x06", bracketed("two\r"), wait, "\r", wait])
+    check("the pasted text is the search term",
+          any(m.startswith("Found") for m in status_lines(out)), True)
+    target = path_of("named-by-paste.txt")
+    run([OLLY], ["x", SAVE, bracketed(target + "\r"), wait])
+    check("a pasted file name doesn't save", os.path.exists(target), False)
+    run([OLLY], ["x", SAVE, bracketed(target + "\r"), wait, "\r", wait])
+    check("until Enter is pressed", read(target), "x\n")
+    existing = path_of("paste-existing.txt", "precious\n")
+    run([OLLY], ["x", SAVE, existing, "\r", wait, bracketed("y\r"), wait])
+    check("a paste can't answer an overwrite question",
+          read(existing), "precious\n")
+
+    # Nor does it decide anything or dismiss anything.
+    path = path_of("paste-recovery.txt", "on disk\n")
+    rec = recovery_path(path)
+    with open(rec, "w") as fh:
+        fh.write("rescued\n")
+    out = run([OLLY, path], [bracketed("x"), wait])
+    check("a paste doesn't dismiss the recovery prompt",
+          b"Recovery data dropped" in out, False)
+    os.remove(rec)
+    path = path_of("paste-dialog.txt", "x\n")
+    out = run([OLLY, path], ["\x0f", wait, bracketed("x\r"), wait])
+    check("a paste doesn't pick from the open dialog",
+          b"Opened" in out, False)
+
+    print("\nterminal replies: read whole, never typed")
+    for label, reply in [("an OSC ended by BEL", "\x1b]10;rgb:1/2/3\x07"),
+                         ("an OSC ended by ST", "\x1b]10;rgb:1/2/3\x1b\\"),
+                         ("a DCS", "\x1bP1$r0m\x1b\\"),
+                         ("an APC", "\x1b_data\x1b\\"),
+                         ("a PM", "\x1b^data\x1b\\"),
+                         ("an SOS", "\x1bXdata\x1b\\")]:
+        check("%s inserts nothing" % label,
+              edit(tmpdir, "ab\n", [reply, "X", SAVE]), "Xab\n")
+    path = path_of("reply-keys.txt", "original\n")
+    run([OLLY, path], ["X", "\x1b]l\x13\x11\x11\x11\x11\x07", wait])
+    check("control bytes in a reply run nothing", read(path), "original\n")
+    path = path_of("reply-prompt.txt", "one two\n")
+    out = run([OLLY, path], ["\x06", "\x1b]10;rgb:1/2/3\x07", "two", "\r", wait])
+    check("a reply doesn't cancel a prompt",
+          any(m.startswith("Found") for m in status_lines(out)), True)
+    check("a pause ends a string that never finishes",
+          edit(tmpdir, "ab\n", ["\x1b]", 0.3, "X", SAVE]), "Xab\n")
+
 
 def test_gutter(tmpdir):
     print("\ngutter: Ctrl-U shows a right-aligned line-number gutter behind a "
@@ -2020,6 +2156,7 @@ def main():
         test_clipboard(tmpdir)
         test_selection_highlight(tmpdir)
         test_osc52_clipboard(tmpdir)
+        test_paste(tmpdir)
         test_gutter(tmpdir)
         test_help(tmpdir)
         test_search(tmpdir)

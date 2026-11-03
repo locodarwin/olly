@@ -46,7 +46,8 @@ enum editorKey {
   END_KEY,
   PAGE_UP,
   PAGE_DOWN,
-  WINCH_KEY   /* not a real keystroke -- a SIGWINCH woke the read loop */
+  WINCH_KEY,  /* not a real keystroke -- nothing to act on, but repaint */
+  PASTE_KEY   /* a bracketed paste arrived and is waiting in paste_buf */
 };
 
 typedef struct erow {
@@ -707,6 +708,7 @@ static void write_recovery_file(void) {
  * undefined behaviour. If the terminal is already gone there is nothing left
  * to restore anyway. */
 static void disable_raw_mode(void) {
+  write_all(STDOUT_FILENO, "\x1b[?2004l", 8);
   tcsetattr(STDIN_FILENO, TCSAFLUSH, &E.orig_termios);
 }
 
@@ -717,7 +719,7 @@ static void disable_raw_mode(void) {
 static volatile sig_atomic_t fatal_signal = 0;
 
 static void handle_fatal_signal(int sig) {
-  static const char reset[] = "\x1b[?25h\x1b[2J\x1b[H";
+  static const char reset[] = "\x1b[?2004l\x1b[?25h\x1b[2J\x1b[H";
   /* Recovery is completed in normal context after this handler returns.
    * Calling the serializer here would run open(), fsync(), and application
    * code from a signal handler, which is not async-signal-safe and can
@@ -785,16 +787,87 @@ static void enable_raw_mode(void) {
 
   if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1) die("tcsetattr");
 
-  /* Turn bracketed paste off even if the terminal or a parent shell left it
-   * on. Olly does not parse the "\x1b[200~...\x1b[201~" wrappers, so with the
-   * mode on a paste would arrive as a stray DEL key (the "\x1b[...~" prefix)
-   * plus literal text; off, a paste is just literal keystrokes and inserts
-   * cleanly. */
-  write_all(STDOUT_FILENO, "\x1b[?2004l", 8);
+  /* Have the terminal mark pastes. Without this a paste is indistinguishable
+   * from typing, so any control bytes in it run as commands: text copied from a
+   * web page could save over a file with Ctrl-S, a path and Enter. */
+  write_all(STDOUT_FILENO, "\x1b[?2004h", 8);
 }
 
 static int read_byte(unsigned char *c) {
   return read(STDIN_FILENO, c, 1) == 1;
+}
+
+/* --- bracketed paste: the terminal wraps a paste in \x1b[200~ ... \x1b[201~, and
+ * everything between is data, read here in one go and acted on by whoever asked
+ * for the key. --- */
+
+#define PASTE_MAX (256 * 1024 * 1024)
+/* Reads time out every 100ms. A paste whose end never comes must not swallow the
+ * keyboard forever, but a slow link can pause mid-paste, and ending too soon
+ * would turn the rest of it back into keystrokes. So be generous. */
+#define PASTE_IDLE_TICKS 20
+
+static char *paste_buf;
+static size_t paste_len;
+static size_t paste_cap;
+static int paste_truncated;
+
+static void paste_append(char c) {
+  if (paste_len == PASTE_MAX) {
+    paste_truncated = 1;
+    return;
+  }
+  if (paste_len == paste_cap) {
+    paste_cap = paste_cap ? paste_cap * 2 : 4096;
+    paste_buf = xrealloc(paste_buf, paste_cap);
+  }
+  paste_buf[paste_len++] = c;
+}
+
+static void read_paste(void) {
+  static const char end[] = "\x1b[201~";
+  const size_t end_len = sizeof(end) - 1;
+  size_t matched = 0;
+  int idle = 0;
+  paste_len = 0;
+  paste_truncated = 0;
+  for (;;) {
+    unsigned char c;
+    ssize_t n = read(STDIN_FILENO, &c, 1);
+    if (fatal_signal) finish_fatal_signal();
+    if (n != 1) {
+      if (n == -1 && errno != EAGAIN && errno != EINTR) die("read");
+      if (++idle >= PASTE_IDLE_TICKS) return;
+      continue;
+    }
+    idle = 0;
+    if ((char)c == end[matched]) {
+      if (++matched == end_len) return;
+      continue;
+    }
+    /* What looked like the end marker wasn't, so it's data after all. */
+    size_t i;
+    for (i = 0; i < matched; i++) paste_append(end[i]);
+    matched = 0;
+    if ((char)c == end[0]) matched = 1;
+    else paste_append((char)c);
+  }
+}
+
+/* Read a string the terminal sent (an OSC, DCS, SOS, PM or APC) through to its
+ * terminator and discard it, given that its opening two bytes are gone. These
+ * only arrive as replies to queries. Left unread, the contents became keystrokes,
+ * typing into the buffer, and any control bytes in them ran as commands. ST ends
+ * all of them, and BEL also ends an OSC. A pause means it isn't coming. */
+static void skip_terminal_string(int is_osc) {
+  unsigned char b;
+  while (read_byte(&b)) {
+    if (is_osc && b == 0x07) return;
+    if (b == 0x1b) {
+      read_byte(&b);  /* the '\\' of an ST */
+      return;
+    }
+  }
 }
 
 /* Escape sequences are consumed in full, to their terminating byte, even when
@@ -834,6 +907,11 @@ static int editor_read_key(void) {
 
   unsigned char b;
   if (!read_byte(&b)) return '\x1b';
+
+  if (b == ']' || b == 'P' || b == 'X' || b == '^' || b == '_') {
+    skip_terminal_string(b == ']');
+    return WINCH_KEY;
+  }
 
   if (b == '[') {
     /* CSI: parameter bytes 0x30-0x3f, intermediates 0x20-0x2f, then a final
@@ -877,6 +955,8 @@ static int editor_read_key(void) {
           case 6: return PAGE_DOWN;
           case 7: return HOME_KEY;
           case 8: return END_KEY;
+          case 200: read_paste(); return PASTE_KEY;
+          case 201: return WINCH_KEY;  /* an end marker with no paste to end */
         }
         break;
     }
@@ -1813,6 +1893,64 @@ static void editor_paste(void) {
   editor_set_status_message("Pasted %d bytes", E.clipsize);
 }
 
+/* Insert one line's worth of pasted bytes at the cursor. A run at a time, not a
+ * byte at a time: every insert rescans the row for tabs, so bytes would make a
+ * long pasted line quadratic. */
+static void paste_insert_run(const char *s, size_t n) {
+  if (n == 0) return;
+  int pre_cx = E.cx, pre_cy = E.cy;
+  if (E.cy == E.numrows) {
+    editor_insert_row(E.numrows, "", 0);
+    struct uchange *ur = uc_new(UC_NEWROW, E.cy, 0, "", 0);
+    ur->cx0 = pre_cx;
+    ur->cy0 = pre_cy;
+    ur->cx1 = pre_cx;
+    ur->cy1 = pre_cy;
+    undo_push(ur);
+  }
+  row_size_check(E.row[E.cy].size, n);
+  struct uchange *u = uc_new(UC_INSERT, E.cy, E.cx, s, n);
+  u->cx0 = pre_cx;
+  u->cy0 = pre_cy;
+  u->cx1 = E.cx + (int)n;
+  u->cy1 = E.cy;
+  undo_push(u);
+  clear_redo();
+  editor_row_insert_n(&E.row[E.cy], E.cx, s, n);
+  E.cx += (int)n;
+}
+
+/* Insert the waiting bracketed paste as one undo step. It is data: line endings
+ * become line breaks and tabs stay, but no other control byte goes in. */
+static void editor_insert_paste(void) {
+  size_t i, run = 0, dropped = 0;
+  if (paste_len == 0) return;
+  undo_group_begin();
+  for (i = 0; i < paste_len; i++) {
+    unsigned char c = (unsigned char)paste_buf[i];
+    if (c == '\r' || c == '\n') {
+      paste_insert_run(paste_buf + run, i - run);
+      if (c == '\r' && i + 1 < paste_len && paste_buf[i + 1] == '\n') i++;
+      editor_insert_newline();
+      run = i + 1;
+    } else if ((c < 0x20 && c != '\t') || c == 0x7f) {
+      paste_insert_run(paste_buf + run, i - run);
+      dropped++;
+      run = i + 1;
+    }
+  }
+  paste_insert_run(paste_buf + run, paste_len - run);
+  undo_group_end();
+  if (paste_truncated)
+    editor_set_status_message("Paste too large: kept the first %d MiB",
+        PASTE_MAX / (1024 * 1024));
+  else if (dropped > 0)
+    editor_set_status_message("Pasted %zu bytes, dropped %zu control characters",
+        paste_len - dropped, dropped);
+  else
+    editor_set_status_message("Pasted %zu bytes", paste_len);
+}
+
 /* Push the clipboard to the terminal's *system* clipboard with OSC 52, so a
  * terminal-native paste (or a Ctrl-V that the terminal intercepts and serves
  * from the system clipboard itself) yields exactly what Olly copied, and what
@@ -2215,6 +2353,15 @@ static void editor_set_status_message(const char *fmt, ...) {
   E.statusmsg_time = time(NULL);
 }
 
+static void prompt_append(char **buf, size_t *bufsize, size_t *buflen, char c) {
+  if (*buflen == *bufsize - 1) {
+    *bufsize *= 2;
+    *buf = xrealloc(*buf, *bufsize);
+  }
+  (*buf)[(*buflen)++] = c;
+  (*buf)[*buflen] = '\0';
+}
+
 static char *editor_prompt(char *prompt, void (*callback)(char *, int)) {
   size_t bufsize = 128;
   char *buf = xmalloc(bufsize);
@@ -2252,12 +2399,16 @@ static char *editor_prompt(char *prompt, void (*callback)(char *, int)) {
     } else if (c >= 32 && c != 127 && c < 256) {
       /* Any byte that is not a control code or one of the >=1000 key codes,
        * so a pasted or typed UTF-8 character enters the prompt intact. */
-      if (buflen == bufsize - 1) {
-        bufsize *= 2;
-        buf = xrealloc(buf, bufsize);
+      prompt_append(&buf, &bufsize, &buflen, (char)c);
+    } else if (c == PASTE_KEY) {
+      /* Pasted text only ever fills the prompt. Enter stays with the user, so a
+       * paste can't accept a file name or answer a question. */
+      size_t i;
+      for (i = 0; i < paste_len; i++) {
+        unsigned char p = (unsigned char)paste_buf[i];
+        if (p >= 32 && p != 127)
+          prompt_append(&buf, &bufsize, &buflen, (char)p);
       }
-      buf[buflen++] = (char)c;
-      buf[buflen] = '\0';
     }
 
     if (callback) callback(buf, c);
@@ -3061,7 +3212,7 @@ static void editor_check_recovery(void) {
   int c;
   do {
     c = editor_read_key();
-  } while (c == WINCH_KEY);
+  } while (c == WINCH_KEY || c == PASTE_KEY);
   if (c != 'r' && c != 'R') {
     editor_set_status_message("Recovery data dropped");
     return;
@@ -3301,7 +3452,7 @@ static void editor_help(void) {
     int c = editor_read_key();
     /* A resize is not a dismiss: fall through to the top of the loop, which
      * re-reads the size and re-lays the screen out at the new dimensions. */
-    if (c == WINCH_KEY) continue;
+    if (c == WINCH_KEY || c == PASTE_KEY) continue;
     if (maxscroll == 0) break;
     int ns;
     if (c == ARROW_DOWN) ns = scroll + 1;
@@ -3614,6 +3765,11 @@ static void editor_process_keypress(void) {
       editor_paste();
       break;
 
+    case PASTE_KEY:
+      if (E.sel_active) selection_delete();
+      editor_insert_paste();
+      break;
+
     case CTRL_KEY('f'):
       editor_find();
       break;
@@ -3754,6 +3910,10 @@ static void editor_cleanup(void) {
   drawbuf_cap = 0;
   free(last_query);
   last_query = NULL;
+  free(paste_buf);
+  paste_buf = NULL;
+  paste_len = 0;
+  paste_cap = 0;
   editor_free_undo_redo();
   free(E.filename);
   E.filename = NULL;

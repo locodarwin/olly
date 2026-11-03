@@ -90,6 +90,13 @@ that row for you automatically. If the cursor is at the very start of a line,
 `Backspace` joins the current line onto the previous one; `Delete` at the very
 end of a line joins the next line onto it.
 
+Pasting from your terminal inserts the text as plain data, in one undo step. Line
+breaks and tabs are kept, and other control characters are dropped, so a paste
+can't save, quit or run any other command. In a prompt, a paste only fills in the
+text: pressing `Enter` is left to you. This relies on the terminal's bracketed
+paste mode, which Olly switches on while it runs. A terminal without it delivers
+a paste as ordinary typing, control characters included.
+
 ## Moving Around
 
 | Key | Action |
