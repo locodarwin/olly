@@ -1055,7 +1055,7 @@ def test_paste(tmpdir):
         fh.write("rescued\n")
     out = run([OLLY, path], [bracketed("x"), wait])
     check("a paste doesn't dismiss the recovery prompt",
-          b"Recovery data dropped" in out, False)
+          b"Recovery skipped" in out, False)
     os.remove(rec)
     path = path_of("paste-dialog.txt", "x\n")
     out = run([OLLY, path], ["\x0f", wait, bracketed("x\r"), wait])
@@ -1423,6 +1423,8 @@ def test_recovery_prompt(tmpdir):
     out = run([OLLY, path], [DOWN, "\x11"])
     check("dismissing the prompt keeps the on-disk buffer",
           b"on disk" in out, True)
+    check("and says when the recovery data goes",
+          b"Recovery skipped: deleted when you save or quit" in out, True)
     check("a dismissed recovery file is removed on quit",
           os.path.exists(rec), False)
 

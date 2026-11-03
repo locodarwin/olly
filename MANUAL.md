@@ -363,7 +363,7 @@ bar says so when Olly starts.
 
 The next time you open that file, Olly notices the recovery file and asks:
 
-    Unsaved changes from a crashed session. R = restore | any key = drop
+    Unsaved changes from a crashed session. R = restore | any key = skip
 
 `R` loads the recovered contents over the buffer and marks them unsaved, so
 `Ctrl-S` keeps them; until you save, the buffer holds the recovered data, not

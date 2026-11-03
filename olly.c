@@ -3247,14 +3247,14 @@ static void editor_check_recovery(void) {
       !recovery_target_matches()) return;
 
   editor_set_status_message(
-      "Unsaved changes from a crashed session. R = restore | any key = drop");
+      "Unsaved changes from a crashed session. R = restore | any key = skip");
   editor_refresh_screen();
   int c;
   do {
     c = editor_read_key();
   } while (c == WINCH_KEY || c == PASTE_KEY);
   if (c != 'r' && c != 'R') {
-    editor_set_status_message("Recovery data dropped");
+    editor_set_status_message("Recovery skipped: deleted when you save or quit");
     return;
   }
 
