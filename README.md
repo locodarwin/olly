@@ -64,15 +64,22 @@ All this in a single C file with zero external dependencies.
 
 ## Install
 
-Just run:
+Paste this into your terminal:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/locodarwin/olly/main/install.sh | sh
+```
+
+It downloads the source, compiles it, installs `olly` to `~/.local/bin` and
+puts that directory on your `PATH` if it isn't there already. All it needs is a
+C compiler and `make`; there is no `sudo`, and if something is missing it tells
+you the command that installs it. Run it again to update. To remove it, delete
+`~/.local/bin/olly`.
+
+### From a copy of the source
 
 ```sh
 make
-```
-
-Then put it somewhere on your `PATH`:
-
-```sh
 make install
 ```
 

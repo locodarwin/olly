@@ -32,6 +32,26 @@ This produces the `olly` binary in the current directory.
 
 ## Installing
 
+The quick way, which needs only a C compiler and `make`:
+
+    curl -fsSL https://raw.githubusercontent.com/locodarwin/olly/main/install.sh | sh
+
+The script downloads the source, compiles it, installs `olly` to `~/.local/bin`
+(or `/usr/local/bin` when run as root) and, if that directory isn't on your
+`PATH` yet, adds it in your shell's startup file (bash, zsh, fish, or
+`~/.profile` for any other shell). It never runs `sudo`; if a tool it needs is
+missing, it prints the command that installs it. Run it again to update.
+
+Options go after `sh -s --`:
+
+- `--prefix DIR` installs to `DIR/bin`.
+- `--ref REF` builds that branch, tag or commit instead of `main`.
+- `--no-path` leaves the startup files alone.
+
+To remove a copy installed this way, delete `~/.local/bin/olly`.
+
+From a copy of the source, after `make`:
+
     make install
 
 The default install location is `/usr/local/bin`. If that directory is not
